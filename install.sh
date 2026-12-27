@@ -46,6 +46,7 @@ config_tmp=""
 config_tmp_dir=""
 asset_tmp_dir=""
 caddy_tmp_dir=""
+caddy_unit_tmp=""
 
 cleanup() {
   [[ -z "${installer_tmp}" ]] || rm -f -- "${installer_tmp}"
@@ -53,6 +54,7 @@ cleanup() {
   [[ -z "${config_tmp_dir}" ]] || rm -rf -- "${config_tmp_dir}"
   [[ -z "${asset_tmp_dir}" ]] || rm -rf -- "${asset_tmp_dir}"
   [[ -z "${caddy_tmp_dir}" ]] || rm -rf -- "${caddy_tmp_dir}"
+  [[ -z "${caddy_unit_tmp}" ]] || rm -f -- "${caddy_unit_tmp}"
 }
 trap cleanup EXIT
 
@@ -771,6 +773,72 @@ install_caddy() {
   command -v caddy >/dev/null 2>&1 || die "Caddy 安装失败：未找到 caddy 命令。"
 }
 
+# 官方 Caddy 的 systemd unit 对 network-online.target 有硬依赖（Requires=）。
+# 部分 VPS 镜像将 network-online.target 超时设得很短或禁用了 wait-online，
+# 会导致开机时 Caddy 因 Result=dependency 被直接放弃启动。
+# systemd 的 drop-in 无法清除 Requires=，因此需覆写 /etc/systemd/system/caddy.service。
+patch_caddy_unit() {
+  local src="" candidate first_line="" dst="/etc/systemd/system/caddy.service"
+
+  [[ "$init_system" == "systemd" ]] || return 0
+  [[ ! -L "$dst" ]] || return 0
+
+  systemctl daemon-reload
+  src="$(systemctl show caddy.service -p FragmentPath --value 2>/dev/null || true)"
+  if [[ -z "$src" || ! -f "$src" ]]; then
+    src=""
+    for candidate in "$dst" /usr/lib/systemd/system/caddy.service /lib/systemd/system/caddy.service; do
+      if [[ -f "$candidate" ]]; then
+        src="$candidate"
+        break
+      fi
+    done
+  fi
+  [[ -n "$src" && -f "$src" ]] || return 0
+  grep -qE '^[[:space:]]*Requires[[:space:]]*=([[:space:]]*|.*[[:space:]])network-online\.target([[:space:]]|$)' "$src" || return 0
+
+  info "移除 caddy.service 对 network-online.target 的硬依赖……"
+  caddy_unit_tmp="$(mktemp /tmp/caddy-unit.XXXXXX)"
+  IFS= read -r first_line <"$src" || true
+  {
+    if [[ "$first_line" != *"$CADDY_MARK"* ]]; then
+      printf '%s: removed Requires=network-online.target\n' "$CADDY_MARK"
+    fi
+    awk '
+      function strip_token(str, tok,    n, i, parts, out) {
+        n = split(str, parts, /[ \t]+/)
+        out = ""
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == "" || parts[i] == tok) continue
+          out = (out == "" ? parts[i] : out " " parts[i])
+        }
+        return out
+      }
+      /^\[/ { in_unit = ($0 ~ /^\[Unit\][ \t]*$/) }
+      in_unit && /^[ \t]*Requires[ \t]*=/ {
+        val = $0
+        sub(/^[ \t]*Requires[ \t]*=/, "", val)
+        rest = strip_token(val, "network-online.target")
+        if (rest != "") print "Requires=" rest
+        next
+      }
+      in_unit && /^[ \t]*After[ \t]*=/ {
+        val = $0
+        sub(/^[ \t]*After[ \t]*=/, "", val)
+        rest = strip_token(val, "network-online.target")
+        if (rest == "") rest = "network.target"
+        print "After=" rest
+        next
+      }
+      { print }
+    ' "$src"
+  } >"$caddy_unit_tmp"
+
+  install -d -m 0755 "$(dirname "$dst")"
+  install -m 0644 "$caddy_unit_tmp" "$dst"
+  systemctl daemon-reload
+}
+
 download_geodata() {
   asset_tmp_dir="$(mktemp -d /tmp/xray-geodata.XXXXXX)"
   info "下载 Loyalsoldier 路由数据……"
@@ -1128,6 +1196,11 @@ start_service() {
     systemctl daemon-reload
     systemctl enable "${name}.service" >/dev/null
     if ! systemctl restart "${name}.service"; then
+      if [[ "$(systemctl show "${name}.service" -p Result --value 2>/dev/null || true)" == "dependency" ]]; then
+        journalctl -u "${name}.service" -n 20 --no-pager >&2 || true
+        systemctl list-units --failed --no-pager >&2 || true
+        die "${name}.service 因依赖单元失败（Result=dependency）未能启动，请检查上方失败的依赖单元。"
+      fi
       journalctl -u "${name}.service" -n 30 --no-pager >&2 || true
       die "${name} 启动失败，请根据上方日志排查。"
     fi
@@ -1385,7 +1458,10 @@ main() {
     check_domain_dns
   fi
   install_xray
-  [[ "$mode" == "reality" ]] || install_caddy
+  if [[ "$mode" != "reality" ]]; then
+    install_caddy
+    patch_caddy_unit
+  fi
   download_geodata
   generate_credentials
   write_config

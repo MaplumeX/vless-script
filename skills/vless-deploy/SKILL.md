@@ -258,6 +258,10 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
   - 确认客户端支持 REALITY 和 Vision；
   - 用 `xray tls ping <目标域名>:443` 检查目标站点。
 - XHTTP 连不上时：
+  - 重启后 443 无响应且 Caddy 无自身日志时，检查 `systemctl status caddy --no-pager` 与
+    `systemctl list-units --failed --no-pager`；若报 `Dependency failed` / `Result=dependency`，
+    通常是 `caddy.service` 仍保留了 `Requires=network-online.target`（新版 `install.sh` 会自动覆写
+    `/etc/systemd/system/caddy.service` 移除该依赖）；
   - 证书没签下来，通常是 DNS 没生效，或 80/443 入站没放行；
   - 用 `curl --resolve <域名>:443:127.0.0.1 https://<域名><路径>/x` 测试，返回 502 说明
     Xray 没在运行；

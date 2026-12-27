@@ -11,7 +11,7 @@
 | GeoIP / GeoSite | `/usr/local/share/xray/geoip.dat`、`geosite.dat` | 全部 |
 | Xray 服务 | `xray.service`（systemd）/ `/etc/init.d/xray`（OpenRC） | 全部 |
 | Caddy 配置 | `/etc/caddy/Caddyfile` | XHTTP、hybrid |
-| Caddy 服务 | `caddy.service`（systemd）/ `/etc/init.d/caddy`（OpenRC） | XHTTP、hybrid |
+| Caddy 服务 | `caddy.service`（systemd，移除硬依赖时会生成 `/etc/systemd/system/caddy.service`）/ `/etc/init.d/caddy`（OpenRC） | XHTTP、hybrid |
 | 伪装站点 | `/var/www/<上行域名>/`、`/var/www/<下行域名>/`（全程 CDN 时只有一个） | XHTTP、hybrid |
 
 重新安装时的处理：
@@ -138,6 +138,22 @@ XHTTP 和 hybrid 方案中，Caddy 转发每个请求时都会带上 `X-Forwarde
 
 Caddy 转发时总会加上 `X-Forwarded-Proto`，并用自己看到的来源覆盖客户端发来的 `X-Forwarded-*`；Xray 又
 只监听本机，请求必经 Caddy，所以这样信任 XFF 是安全的。
+
+### 重启后 Caddy 未启动（`Dependency failed`）
+
+官方 Caddy 的 systemd 单元默认带有硬依赖 `Requires=network-online.target`。部分 VPS 镜像将
+`network-online.target` 的超时设得很短，或禁用了 `*-wait-online.service`，装机当下服务能正常
+启动，但机器重启后会因为 `network-online.target` 失败导致 `caddy.service` 被直接放弃启动
+（`Result=dependency`），且 Caddy 自身不会留下日志。
+
+现在的脚本在 systemd 环境下会自动覆写 `/etc/systemd/system/caddy.service`，移除对
+`network-online.target` 的依赖（仅保留 `After=network.target`）。旧版本安装的节点可以重新运行
+脚本，或检查当前生效的 unit 与失败单元：
+
+```bash
+systemctl cat caddy.service
+systemctl list-units --failed --no-pager
+```
 
 ### 自动探测到的公网地址不正确
 

@@ -165,7 +165,8 @@ mihomo 等其他内核需要确认能识别；启用 VLESS Encryption 或 ECH �
 - 用 [XTLS/Xray-install](https://github.com/XTLS/Xray-install) 官方脚本安装或升级 Xray，
   Alpine 使用官方的 Alpine 安装器；
 - 生成 UUID；REALITY 另生成 X25519 密钥对和 Short ID，XHTTP 另生成随机路径；
-- XHTTP 和 hybrid：通过系统包管理器安装 Caddy，自动申请证书；
+- XHTTP 和 hybrid：通过系统包管理器安装 Caddy，自动申请证书；在 systemd 上移除
+  `caddy.service` 对 `network-online.target` 的硬依赖，避免部分 VPS 镜像重启后 Caddy 无法启动；
 - 下载 Loyalsoldier 的 `geoip.dat` 和 `geosite.dat`，每周一 04:30 自动更新；
 - 写入前用 Xray 和 Caddy 校验配置，检查端口占用；
 - UFW 或 firewalld 已启用时，自动放行所需端口；
