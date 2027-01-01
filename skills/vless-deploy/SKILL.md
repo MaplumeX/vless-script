@@ -59,24 +59,30 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 经过 CDN 时：
 - 用户有优选 IP 或优选域名，就加 `--cdn-address`；
-- 用户想在握手里隐藏自己的域名，就加 `--ech`。要告诉用户：客户端必须支持 ECH，否则连不上；
-  ECH 只作用于经过 Cloudflare 的那一段；
+- 脚本默认启用 ECH（握手中隐藏真实域名，避免 SNI 暴露触发举报）。要告诉用户：客户端必须支持
+  ECH，否则连不上；ECH 只作用于经过 Cloudflare 的那一段。用户的客户端或网络不支持 ECH 时，
+  加 `--no-ech` 关闭；
 - 脚本默认启用 VLESS Encryption + Vision（`--vless-enc on`），所有链接都会带上 `encryption=` 和
   `flow=`，需要较新的 Xray 内核。用户的客户端不支持时，加 `--vless-enc off`，并告诉用户这样
   Cloudflare 能看到 UUID 和访问目标；
 - 执行脚本前，所有域名都必须是灰云，否则证书签不下来。
 
+全部 XHTTP 方案默认启用 Padding 混淆（`--xpadding-obfs on`，用随机自定义请求头和 `tokenish`
+替换默认的 `x_padding=XXXX…` 特征），需要较新的 Xray 内核（v26.2+）。用户的旧客户端或第三方
+内核不支持时，可以加 `--xpadding-obfs off` 关闭。
+
 不经过 CDN 时默认不启用 VLESS Encryption；用户明确想要 Vision 的填充时，可以加 `--vless-enc on`。
 
 hybrid 收集 `--up-domain` 和 `--down-domain`（建议用不同的主域名），可选 `--cdn-address`（不能是
-IPv6）。它不接受 `--cdn` 和 `--ech`。执行前要和用户确认 DNS：上行域名只配指向本机 IPv6 的 AAAA，
+IPv6）。它固定启用 ECH、VLESS Encryption、Vision 和 Padding 混淆，不接受 `--cdn`、`--no-ech`、
+`--vless-enc off` 和 `--xpadding-obfs off`。执行前要和用户确认 DNS：上行域名只配指向本机 IPv6 的 AAAA，
 下行域名只配指向本机 IPv4 的 A，两者都先保持灰云。
 REALITY 方案在 NAT 或多出口环境下，可以额外用 `--address` 指定客户端实际连接的地址。
 
 客户端 TLS 指纹默认是 `chrome`，这是 Xray 官方推荐的主流做法，一般不用改。用户明确
 希望不用 uTLS 时，XHTTP 方案可以加 `--fingerprint unsafe`（原生 Go TLS）。这时要告诉
-用户：Xray 官方不推荐这样做，非 Xray 内核的客户端也可能不认识这个值。REALITY 方案
-不能用 `unsafe`。连接出现握手卡顿时，可以试试 `--fingerprint firefox`。
+用户：Xray 官方不推荐这样做，非 Xray 内核的客户端也可能不认识这个值，经过 Cloudflare CDN 时
+更不建议使用。REALITY 方案不能用 `unsafe`。连接出现握手卡顿时，可以试试 `--fingerprint firefox`。
 
 ## 2. 部署前检查（只读）
 
@@ -115,8 +121,8 @@ agent 没有交互终端，必须通过参数把选择全部传进去，否则�
 ```bash
 sudo bash ./install.sh --mode reality --domain <目标域名> [--address <地址>]
 sudo bash ./install.sh --mode xhttp --up-domain <上行域名> --down-domain <下行域名> \
-  [--cdn up [--cdn-address <优选地址>] [--ech]] [--vless-enc on|off]
-sudo bash ./install.sh --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--ech] [--vless-enc on|off]
+  [--cdn up [--cdn-address <优选地址>] [--no-ech]] [--vless-enc on|off] [--xpadding-obfs on|off]
+sudo bash ./install.sh --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] [--vless-enc on|off] [--xpadding-obfs on|off]
 sudo bash ./install.sh --mode hybrid --up-domain <上行域名> --down-domain <下行域名> [--cdn-address <IPv4 优选地址>]
 ```
 
@@ -222,9 +228,9 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
 
 1. 先确认服务端正常：
    - `--cdn up`：把直连链接交给用户，让用户确认能连上；
-   - `--cdn full`：域名还是灰云、没加 `--ech` 且没指定 `--cdn-address` 时，CDN 链接此时就会直连
-     本机，可以先测一次。否则用 `curl --resolve <域名>:443:127.0.0.1 https://<域名>/` 确认
-     Caddy 正常；
+   - `--cdn full`：默认启用 ECH，域名在灰云阶段无法用主链接测试，先用
+     `curl --resolve <域名>:443:127.0.0.1 https://<域名>/` 确认 Caddy 正常；仅在显式加了 `--no-ech`
+     且没指定 `--cdn-address` 时，CDN 链接会在灰云阶段直连本机，可以先测一次；
    - hybrid：在下行域名还是灰云时，让用户用测试链接确认能连上。
 2. 让用户按清单逐项完成 Cloudflare 设置：Full (strict)、关闭 Always Use HTTPS、关闭
    Bot Fight Mode 或添加 WAF 跳过规则；启用 ECH 时，确认边缘证书中的 ECH 开关已打开。
@@ -236,8 +242,9 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
 4. 让用户用 CDN 链接实际连接测试。连不上时，依次排查：
    - SSL 模式是否为 Flexible：如果是，会出现重定向循环；
    - Bot Fight Mode 或 WAF 是否拦截了 POST 请求：会返回 403 或质询页；
-   - 启用了 ECH 时：客户端是否支持 ECH；客户端能否访问 DoH 地址（默认 `dns.alidns.com`）；
-     Cloudflare 的 ECH 开关是否打开。可以删掉链接里的 `ech` 参数对比测试；
+   - 启用了 ECH 时（CDN 模式默认启用）：客户端是否支持 ECH；客户端能否访问 DoH 地址（默认
+     `dns.alidns.com`）；Cloudflare 的 ECH 开关是否打开。可以删掉链接里的 `ech` 参数对比测试，
+     或加 `--no-ech` 重装；
    - 如果用户把模式改成了 `stream-up` 或 `stream-one`：Cloudflare 的 gRPC 开关是否已经打开。
 
 ## 5. 部署后检查与排障
@@ -259,12 +266,15 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
   - 证书没签下来，通常是 DNS 没生效，或 80/443 入站没放行；
   - 用 `curl --resolve <域名>:443:127.0.0.1 https://<域名><路径>/x` 测试，返回 502 说明
     Xray 没在运行；
-  - 客户端需要支持 xhttp 和 `extra.downloadSettings`；在 mihomo 中手动配置时要设置
-    `client-fingerprint`，值与链接里的 `fp` 一致（默认 `chrome`）。mihomo 留空时会用原生 Go TLS。
+  - 客户端需要支持 xhttp、Padding 混淆（`xPaddingObfsMode`）和 `extra.downloadSettings`；
+    若 Xray 日志报 `invalid padding`（HTTP 400），通常是客户端内核过老或手动配置漏掉了混淆字段，
+    旧客户端可加 `--xpadding-obfs off` 重装；在 mihomo 中手动配置时还要设置 `client-fingerprint`，
+    值与链接里的 `fp` 一致（默认 `chrome`），mihomo 留空时会用原生 Go TLS。
 - 启用了 VLESS Encryption（链接里有 `encryption=mlkem768…`）的节点连不上时：先确认客户端内核
   足够新，能识别 `encryption=` 和 `flow=xtls-rprx-vision`；旧客户端可以改用 `--vless-enc off` 重装。
 - hybrid 连不上时，除上面几项外：
-  - 客户端内核是否足够新，能识别链接里的 `encryption=`、`flow=xtls-rprx-vision` 和 ECH；
+  - 客户端内核是否足够新（v26.2+），能识别链接里的 `encryption=`、`flow=xtls-rprx-vision`、
+    Padding 混淆和 ECH；
   - 客户端网络是否同时有 IPv4 和 IPv6（`curl -6 https://api64.ipify.org`）；
   - 上行域名是否只有 AAAA、仍是灰云；云安全组是否对 IPv6 放行了 443；
   - 测试链接能用、主链接不能用时，问题在 Cloudflare 这一段（橙云、SSL 模式、WAF、ECH 开关）。

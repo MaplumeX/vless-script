@@ -11,6 +11,7 @@ VLESS + XHTTP + TLS。Caddy 在 443 上用你自己域名的真实证书终止 T
 - [进阶：上行和下行分走 IPv4 / IPv6](#进阶上行和下行分走-ipv4--ipv6)
 - [进阶：经过 Cloudflare CDN](#进阶经过-cloudflare-cdn)
 - [ECH](#ech)
+- [XHTTP Padding 混淆](#xhttp-padding-混淆)
 - [VLESS Encryption + Vision](#vless-encryption--vision)
 - [伪装站点](#伪装站点)
 - [客户端与指纹](#客户端与指纹)
@@ -26,7 +27,8 @@ VLESS + XHTTP + TLS。Caddy 在 443 上用你自己域名的真实证书终止 T
 | 来源地址 | 信任 Caddy 转发的 `X-Forwarded-For`（`sockopt.trustedXForwardedFor`），Xray 日志记录客户端的真实地址；经过 Cloudflare 时记录的是 Cloudflare 节点的地址 |
 | 上行 | 上行域名，ALPN `h2` |
 | 下行 | 下行域名（`extra.downloadSettings`），ALPN `h2`；全程 CDN 时与上行同一个域名 |
-| CDN | 可选，`--cdn up` 或 `--cdn full`（仅 Cloudflare），可选 ECH |
+| CDN | 可选，`--cdn up` 或 `--cdn full`（仅 Cloudflare），默认启用 ECH（可用 `--no-ech` 关闭） |
+| Padding 混淆 | 默认启用（`xPaddingObfsMode: true`，`tokenish`，每次安装随机生成自定义请求头）；可用 `--xpadding-obfs off` 关闭 |
 | VLESS 层 | 经过 CDN 时默认启用 VLESS Encryption + Vision，否则默认 `none`；可用 `--vless-enc on/off` 修改 |
 | 客户端指纹 | 默认 `chrome`，可用 `--fingerprint` 修改，包括 `unsafe`（原生 Go TLS） |
 | 其他路径 | 每个域名各自的伪装站点 `/var/www/<域名>/`，默认为空 |
@@ -114,14 +116,14 @@ down.example.com.  AAAA  2001:db8::10
 2. 运行脚本。在交互菜单中选择 CDN 方式，或者直接加参数：
 
    ```bash
-   # 上行走 CDN、下行直连
+   # 上行走 CDN、下行直连（默认启用 ECH、VLESS Encryption 和 Padding 混淆）
    sudo bash install.sh --mode xhttp \
      --up-domain up.example.com --down-domain down.example.com \
-     --cdn up [--cdn-address <优选IP或域名>] [--ech]
+     --cdn up [--cdn-address <优选IP或域名>] [--no-ech]
 
-   # 全程走 CDN
+   # 全程走 CDN（默认启用 ECH、VLESS Encryption 和 Padding 混淆）
    sudo bash install.sh --mode xhttp --cdn full --domain cdn.example.com \
-     [--cdn-address <优选IP或域名>] [--ech]
+     [--cdn-address <优选IP或域名>] [--no-ech]
    ```
 
    经过 CDN 的链接都使用 `packet-up`，不依赖 Cloudflare 的 gRPC 开关；并且总是带上 `host` 参数，
@@ -140,7 +142,10 @@ down.example.com.  AAAA  2001:db8::10
 
 - `--cdn up` 时下行直连，服务器 IP 并没有被隐藏。这种方式的目的是让上下行难以关联，而不是隐藏 IP。
 - 全程 CDN 时所有流量都由 Cloudflare 转发。免费套餐在国内晚高峰可能较慢，长期大流量使用也可能
-  违反 Cloudflare 的服务条款。
+  触发 Cloudflare 的自动化风控或违反服务条款。即使启用了 Padding 混淆、ECH 和 VLESS Encryption，
+  也只能降低特征识别风险，无法保证完全不被限流或封禁。
+- 客户端请务必升级到较新的 Xray 内核：旧版会发出 `Go-http-client` 的 `User-Agent`，也不支持
+  `xPaddingObfsMode`；经过 Cloudflare 时也不要使用 `--fingerprint unsafe`。
 - 用 `--vless-enc off` 关闭 VLESS Encryption 时，Cloudflare 能看到 VLESS 头部（UUID 和目标地址）。
   访问 HTTPS 网站时，网页内容仍由内层 TLS 保护。
 - 域名切换为橙云后，重新运行脚本时 DNS 检查会给出提醒，但不会中断安装；已签发的证书不受影响。
@@ -152,17 +157,41 @@ Cloudflare 的 ECH 配置并完成握手。但没有用真实的 Cloudflare 域�
 
 ## ECH
 
-加 `--ech`（或在交互菜单中选择启用）后，所有经过 CDN 的链接都会带上 `ech` 参数。客户端先通过 DoH
-查询 `cloudflare-ech.com` 的 HTTPS 记录，取得 Cloudflare 的 ECH 公钥，再把真实的 SNI（你的域名）
-加密后放进 ClientHello。外部只能看到所有 Cloudflare 站点共用的 `cloudflare-ech.com`。
+经过 CDN（`--cdn up` 或 `--cdn full`）时，脚本**默认启用 ECH**，所有经过 CDN 的链接都会带上 `ech`
+参数。客户端先通过 DoH 查询 `cloudflare-ech.com` 的 HTTPS 记录，取得 Cloudflare 的 ECH 公钥，再把
+真实的 SNI（你的域名）加密后放进 ClientHello。外部只能看到所有 Cloudflare 站点共用的
+`cloudflare-ech.com`，可避免明文 SNI 暴露触发针对域名的封锁或批量举报。
 
 - 默认的配置来源是 `cloudflare-ech.com+https://dns.alidns.com/dns-query`：通过阿里 DoH 查询，在国内
   也能直连；查询的是公共域名，不会暴露你自己的域名。可以用 `--ech-config` 换成别的 DoH 地址，或直接
   填 base64 格式的 ECHConfigList（不推荐，Cloudflare 会定期轮换密钥）。
 - ECH 只作用于客户端到 Cloudflare 这一段。`--cdn up` 时直连的下行仍然是明文 SNI。
 - 客户端必须支持 ECH（例如较新的 Xray 内核；v2rayN / v2rayNG 都能识别链接里的 `ech` 参数）。客户端
-  不支持或取不到 ECH 配置时会直接连不上，不会退回普通 TLS，这时删掉链接里的 `ech` 参数即可。
+  不支持、所在网络拦截 ECH 或取不到 ECH 配置时会直接连不上，不会退回普通 TLS；可以在安装时加
+  `--no-ech`（或在交互菜单选“否”），或直接删掉链接里的 `ech` 参数。
 - ECH 由 Cloudflare 终止，所以域名还是灰云时，带 ECH 的链接连不通。
+
+## XHTTP Padding 混淆
+
+XHTTP 默认会在请求的 `Referer` 里附上 `?x_padding=XXXX…`、并在服务端响应头里返回 `X-Padding: XXXX…`
+（一长串重复的 `X`）。这一固定特征容易被 CDN 的自动化风控识别。
+
+因此，脚本在**所有 XHTTP 方案中默认启用** Xray 的 Padding 混淆（`xPaddingObfsMode: true`），
+对性能没有明显影响：
+
+- `xPaddingMethod: "tokenish"`：把重复的 `X` 替换为随机 Base62 字符串；
+- `xPaddingPlacement: "header"`：放进单独的 HTTP 请求头和响应头，不拼接在 `Referer` 或 URL 查询参数里；
+- `xPaddingHeader`：每次安装随机生成一个普通风格的自定义请求头（例如 `X-Trace-Nonce`），避免所有人共用
+  同一个固定头名（也不会使用 `X-Cache` 这类容易与 CDN 冲突的头名）。
+
+服务端通过 `xhttpSettings.extra` 启用，客户端则同时写入链接 `extra` 的顶层和 `downloadSettings.xhttpSettings`
+中，保证上下行分离时两条连接都符合服务端校验。
+
+需要知道：
+
+- 服务端只有一个 `xhttp-in` 入站，所以**一次安装的所有链接会一起生效**；
+- 该功能需要较新的 Xray 内核（v26.2 及以上）。如果使用的旧客户端或第三方内核（如 mihomo）不支持、
+  导致服务端报 `invalid padding`（HTTP 400），可以加 `--xpadding-obfs off` 重新安装关闭它。
 
 ## VLESS Encryption + Vision
 
@@ -206,9 +235,9 @@ chmod -R u=rwX,go=rX /var/www/up.example.com /var/www/down.example.com
 
 ## 客户端与指纹
 
-导入链接中的下行配置放在 `extra` 参数里（URL 编码的 JSON，包含 `downloadSettings`），需要较新的
-Xray 系客户端或 mihomo 才能识别。全程 CDN 链接没有 `extra` 参数。启用 ECH 时，客户端还需要支持
-`ech` 参数，见上文 [ECH](#ech)。
+导入链接中的 Padding 混淆和下行配置都放在 `extra` 参数里（URL 编码的 JSON），需要较新的 Xray 系
+客户端才能完整识别。全程 CDN 链接在关闭 Padding 混淆（`--xpadding-obfs off`）时没有 `extra` 参数。
+启用 ECH 时，客户端还需要支持 `ech` 参数，见上文 [ECH](#ech)。
 
 链接中的上行（`fp`）和下行（`downloadSettings.tlsSettings.fingerprint`）都会写明指纹，默认为 `chrome`。
 这是 Xray 官方推荐的、也是主流的做法。之所以必须写明，是因为不同客户端对留空的处理相反：Xray 系
@@ -217,4 +246,5 @@ Xray 系客户端或 mihomo 才能识别。全程 CDN 链接没有 `extra` 参�
 
 如果你认同“完全不用 uTLS、只用原生 TLS”的思路，可以加 `--fingerprint unsafe`。`unsafe` 不会降低加密
 强度，也不会跳过证书校验，只是 ClientHello 会呈现 Go 程序的特征，不再模仿浏览器。Xray 官方不推荐
-这样做，非 Xray 内核的客户端也可能不认识这个值。
+这样做，非 Xray 内核的客户端也可能不认识这个值；**经过 Cloudflare CDN 时更不建议使用 `unsafe`**，
+容易触发 CDN 的异常客户端检测。

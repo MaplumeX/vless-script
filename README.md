@@ -11,7 +11,7 @@
 | 需要域名 | 不需要（借用别人的站点） | 两个自有域名（全程 CDN 时一个） | 两个自有域名 |
 | 443 端口 | Xray 直接监听 | Caddy 终止 TLS，转给本地 Xray | 同 XHTTP |
 | 上下行 | 同一条连接 | 拆成两条连接、走两个域名 | 上行 IPv6 直连，下行 IPv4 经 Cloudflare + ECH |
-| Cloudflare CDN | 不支持 | 可选：上行或全程经过，可选 ECH | 下行固定经过 |
+| Cloudflare CDN | 不支持 | 可选：上行或全程经过（默认启用 ECH） | 下行固定经过 |
 | 额外要求 | 无 | 无 | 本机公网 IPv6；客户端网络同时有 IPv4 和 IPv6 |
 | 适合 | 想最快部署、没有域名 | 想用自己的真实证书、拆分上下行 | 想让上下行最难被关联 |
 
@@ -92,8 +92,8 @@ curl -fsSL "$URL" | sudo bash -s -- --mode reality --domain www.example.com
 curl -fsSL "$URL" | sudo bash -s -- --mode xhttp \
   --up-domain up.example.com --down-domain down.example.com
 
-# XHTTP，全程经过 Cloudflare 并启用 ECH
-curl -fsSL "$URL" | sudo bash -s -- --mode xhttp --cdn full --domain cdn.example.com --ech
+# XHTTP，全程经过 Cloudflare（默认启用 ECH、VLESS Encryption 和 Padding 混淆）
+curl -fsSL "$URL" | sudo bash -s -- --mode xhttp --cdn full --domain cdn.example.com
 
 # hybrid
 curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
@@ -113,9 +113,11 @@ curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
 | `--down-domain` | XHTTP、hybrid | 下行域名，必须与上行域名不同 |
 | `--cdn` | XHTTP | `none`（默认）、`up`（上行经 Cloudflare）、`full`（一个域名，全程经 Cloudflare） |
 | `--cdn-address` | XHTTP、hybrid | CDN 链接使用的优选 IP 或域名，默认用经过 CDN 的域名；hybrid 中不能是 IPv6 |
-| `--ech` | XHTTP | 为 CDN 链接启用 ECH，需要客户端支持 |
-| `--ech-config` | XHTTP、hybrid | ECH 配置来源，默认 `cloudflare-ech.com+https://dns.alidns.com/dns-query`；指定时自动启用 `--ech` |
+| `--ech` | XHTTP | 为 CDN 链接启用 ECH（经过 CDN 时默认启用，保留以兼容旧命令） |
+| `--no-ech` | XHTTP | 为 CDN 链接关闭 ECH（兼容不支持 ECH 的客户端或网络） |
+| `--ech-config` | XHTTP、hybrid | ECH 配置来源，默认 `cloudflare-ech.com+https://dns.alidns.com/dns-query`；指定时自动启用 ECH |
 | `--vless-enc` | XHTTP | `on` / `off`，是否启用 VLESS Encryption + Vision；经过 CDN 时默认 `on`，否则默认 `off` |
+| `--xpadding-obfs` | XHTTP | `on` / `off`，是否启用 XHTTP Padding 混淆，默认 `on`；hybrid 固定启用 |
 | `--fingerprint` | 全部 | 客户端 TLS 指纹，默认 `chrome`；`unsafe`（原生 Go TLS）只能用于 XHTTP |
 | `-f, --force` | 全部 | 不询问，直接覆盖已有的 Xray / Caddy 配置 |
 | `-h, --help` | — | 显示帮助 |
@@ -124,8 +126,9 @@ curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
 
 - 未指定 `--mode` 时：给出 `--cdn`、`--up-domain` 或 `--down-domain` 视为 XHTTP，只给出
   `--domain` 视为 REALITY，否则显示菜单；
-- hybrid 必须显式指定 `--mode hybrid` 或在菜单中选择。它固定启用 VLESS Encryption、Vision 和 ECH，
-  传入 `--cdn`、`--ech` 或 `--vless-enc off` 会被忽略；
+- hybrid 必须显式指定 `--mode hybrid` 或在菜单中选择。它固定启用 VLESS Encryption、Vision、
+  XHTTP Padding 混淆和 ECH，传入 `--cdn`、`--no-ech`、`--vless-enc off` 或 `--xpadding-obfs off`
+  会被忽略；
 - `--fingerprint` 的全部可选值见 `bash install.sh --help`。
 
 ## 安装完成后
@@ -144,8 +147,9 @@ Cloudflare 设置清单。
     两个域名的站点应当各不相同，详见 [XHTTP 方案 · 伪装站点](docs/xhttp.md#伪装站点)；
   - 经过 CDN 时，按脚本打印的清单完成 Cloudflare 设置，再把对应域名切换为橙云。
 
-客户端需要较新的 Xray 内核（如 v2rayN、v2rayNG）。XHTTP 链接的下行配置放在 `extra` 参数里，
-mihomo 等其他内核需要确认能识别；启用 VLESS Encryption 或 ECH 时，对客户端的要求更高。
+客户端需要较新的 Xray 内核（如 v2rayN、v2rayNG）。XHTTP 链接默认启用 Padding 混淆并把下行配置放在
+`extra` 参数里，旧版 Xray 或 mihomo 等其他内核如果不支持，可以用 `--xpadding-obfs off` 关闭；
+启用 VLESS Encryption 或 ECH 时，对客户端内核版本的要求更高。
 
 ## 重新安装与切换方案
 
@@ -164,7 +168,7 @@ mihomo 等其他内核需要确认能识别；启用 VLESS Encryption 或 ECH �
 
 - 用 [XTLS/Xray-install](https://github.com/XTLS/Xray-install) 官方脚本安装或升级 Xray，
   Alpine 使用官方的 Alpine 安装器；
-- 生成 UUID；REALITY 另生成 X25519 密钥对和 Short ID，XHTTP 另生成随机路径；
+- 生成 UUID；REALITY 另生成 X25519 密钥对和 Short ID，XHTTP 另生成随机路径和随机 Padding 混淆请求头；
 - XHTTP 和 hybrid：通过系统包管理器安装 Caddy，自动申请证书；在 systemd 上移除
   `caddy.service` 对 `network-online.target` 的硬依赖，避免部分 VPS 镜像重启后 Caddy 无法启动；
 - 下载 Loyalsoldier 的 `geoip.dat` 和 `geosite.dat`，每周一 04:30 自动更新；

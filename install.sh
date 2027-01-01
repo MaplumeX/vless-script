@@ -33,7 +33,10 @@ cdn_mode=""
 cdn_address=""
 ech=""
 ech_config="$DEFAULT_ECH_CONFIG"
+ech_config_set="false"
 site_domains=()
+xpadding_obfs=""
+xpadding_header=""
 vless_enc=""
 vless_decryption="none"
 vless_encryption="none"
@@ -77,45 +80,51 @@ usage() {
   sudo bash install.sh
   sudo bash install.sh --mode reality --domain example.com [--address 203.0.113.10] [--force]
   sudo bash install.sh --mode xhttp --up-domain up.example.com --down-domain down.example.com
-                       [--cdn up [--cdn-address 104.16.0.1] [--ech]] [--vless-enc on|off] [--force]
+                       [--cdn up [--cdn-address 104.16.0.1] [--no-ech]] [--vless-enc on|off]
+                       [--xpadding-obfs on|off] [--force]
   sudo bash install.sh --mode xhttp --cdn full --domain cdn.example.com
-                       [--cdn-address 104.16.0.1] [--ech] [--vless-enc on|off] [--force]
+                       [--cdn-address 104.16.0.1] [--no-ech] [--vless-enc on|off]
+                       [--xpadding-obfs on|off] [--force]
   sudo bash install.sh --mode hybrid --up-domain up.example.com --down-domain down.example.com
                        [--cdn-address 104.16.0.1] [--force]
 
 参数：
-  -m, --mode         安装方案：reality（VLESS + REALITY + Vision）、
-                     xhttp（VLESS + XHTTP + TLS，Caddy 前置）或
-                     hybrid（VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，
-                     下行 IPv4 经 Cloudflare + ECH）
-  -d, --domain       REALITY 伪装站点域名；--cdn full 时为经过 Cloudflare 的那个域名
-                     （不要带协议、端口或路径）
-  -a, --address      REALITY 模式下客户端连接的服务器公网 IP 或域名；默认自动探测
-      --up-domain    xhttp / hybrid 的上行域名（需解析到本机；hybrid 只配 AAAA）
-      --down-domain  xhttp / hybrid 的下行域名（需解析到本机，且与上行域名不同；
-                     hybrid 只配 A，安装后切换为橙云）
-      --cdn          XHTTP 模式的 CDN（Cloudflare）方式：
-                       none  两个域名都直连（默认）
-                       up    上行域名经过 CDN、下行域名直连，另输出全程 CDN 应急链接
-                       full  只用一个域名，上下行都经过 CDN
-      --cdn-address  CDN 链接使用的优选 IP 或优选域名；默认使用经过 CDN 的域名
-                     （hybrid 只接受 IPv4 优选 IP 或域名）
-      --ech          为 CDN 链接启用 ECH（隐藏真实域名，需要客户端支持）
-      --ech-config   ECH 配置来源，默认 cloudflare-ech.com+https://dns.alidns.com/dns-query；
-                     也可填 base64 的 ECHConfigList。指定时自动启用 --ech
-      --vless-enc    xhttp 方案是否启用 VLESS Encryption + Vision（on / off）；
-                     经过 CDN 时默认 on，不经过时默认 off。所有链接一起生效，
-                     需要较新的 Xray 内核。hybrid 固定启用
-      --fingerprint  写入导入链接的客户端 TLS 指纹，默认 chrome；可选 chrome、firefox、
-                     safari、ios、android、edge、360、qq、random、randomized、
-                     randomizednoalpn，以及仅 xhttp 方案可用的 unsafe（原生 Go TLS）
-  -f, --force        无交互覆盖已有 Xray / Caddy 配置
-  -h, --help         显示帮助
+  -m, --mode           安装方案：reality（VLESS + REALITY + Vision）、
+                       xhttp（VLESS + XHTTP + TLS，Caddy 前置）或
+                       hybrid（VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，
+                       下行 IPv4 经 Cloudflare + ECH）
+  -d, --domain         REALITY 伪装站点域名；--cdn full 时为经过 Cloudflare 的那个域名
+                       （不要带协议、端口或路径）
+  -a, --address        REALITY 模式下客户端连接的服务器公网 IP 或域名；默认自动探测
+      --up-domain      xhttp / hybrid 的上行域名（需解析到本机；hybrid 只配 AAAA）
+      --down-domain    xhttp / hybrid 的下行域名（需解析到本机，且与上行域名不同；
+                       hybrid 只配 A，安装后切换为橙云）
+      --cdn            XHTTP 模式的 CDN（Cloudflare）方式：
+                         none  两个域名都直连（默认）
+                         up    上行域名经过 CDN、下行域名直连，另输出全程 CDN 应急链接
+                         full  只用一个域名，上下行都经过 CDN
+      --cdn-address    CDN 链接使用的优选 IP 或优选域名；默认使用经过 CDN 的域名
+                       （hybrid 只接受 IPv4 优选 IP 或域名）
+      --ech            为 CDN 链接启用 ECH（经过 CDN 时默认启用，隐藏真实域名，需客户端支持）
+      --no-ech         为 CDN 链接关闭 ECH（兼容不支持 ECH 的客户端或网络；hybrid 固定启用）
+      --ech-config     ECH 配置来源，默认 cloudflare-ech.com+https://dns.alidns.com/dns-query；
+                       也可填 base64 的 ECHConfigList。指定时自动启用 ECH
+      --vless-enc      xhttp 方案是否启用 VLESS Encryption + Vision（on / off）；
+                       经过 CDN 时默认 on，不经过时默认 off。所有链接一起生效，
+                       需要较新的 Xray 内核。hybrid 固定启用
+      --xpadding-obfs  xhttp 方案是否启用 XHTTP Padding 混淆（on / off，默认 on）；
+                       用随机请求头和 tokenish 替换默认的 x_padding=XXXX… 特征。
+                       所有链接一起生效，需要较新的 Xray 内核。hybrid 固定启用
+      --fingerprint    写入导入链接的客户端 TLS 指纹，默认 chrome；可选 chrome、firefox、
+                       safari、ios、android、edge、360、qq、random、randomized、
+                       randomizednoalpn，以及仅 xhttp 方案可用的 unsafe（原生 Go TLS）
+  -f, --force          无交互覆盖已有 Xray / Caddy 配置
+  -h, --help           显示帮助
 
 未指定 --mode 时：给出 --cdn、--up-domain 或 --down-domain 视为 xhttp，
 只给出 --domain 视为 reality，否则在终端中显示菜单供选择。hybrid 需要显式指定
---mode hybrid 或在菜单中选择；它固定启用 VLESS Encryption、Vision 和 ECH，
-不接受 --cdn 和 --ech。
+--mode hybrid 或在菜单中选择；它固定启用 VLESS Encryption、Vision、XHTTP Padding 混淆
+和 ECH，不接受 --cdn、--no-ech、--vless-enc off 和 --xpadding-obfs off。
 EOF
 }
 
@@ -160,15 +169,24 @@ while (($# > 0)); do
       ech="true"
       shift
       ;;
+    --no-ech)
+      ech="false"
+      shift
+      ;;
     --ech-config)
       (($# >= 2)) || die "$1 缺少参数"
-      ech="true"
+      ech_config_set="true"
       ech_config="$2"
       shift 2
       ;;
     --vless-enc)
       (($# >= 2)) || die "$1 缺少参数"
       vless_enc="${2,,}"
+      shift 2
+      ;;
+    --xpadding-obfs)
+      (($# >= 2)) || die "$1 缺少参数"
+      xpadding_obfs="${2,,}"
       shift 2
       ;;
     --fingerprint)
@@ -306,25 +324,37 @@ EOF
   if [[ "$mode" == "reality" ]]; then
     [[ -z "$up_domain" && -z "$down_domain" ]] ||
       warn "--up-domain/--down-domain 仅用于 xhttp 方案，已忽略。"
-    [[ -z "$cdn_mode" && -z "$cdn_address" && -z "$ech" && -z "$vless_enc" ]] ||
-      warn "--cdn/--cdn-address/--ech/--vless-enc 仅用于 xhttp 方案，已忽略。"
+    [[ -z "$cdn_mode" && -z "$cdn_address" && -z "$ech" && "$ech_config_set" != "true" && -z "$vless_enc" && -z "$xpadding_obfs" ]] ||
+      warn "--cdn/--cdn-address/--ech/--no-ech/--ech-config/--vless-enc/--xpadding-obfs 仅用于 xhttp 方案，已忽略。"
     cdn_mode=""
     cdn_address=""
     ech=""
+    ech_config_set="false"
     vless_enc=""
+    xpadding_obfs=""
   elif [[ "$mode" == "hybrid" ]]; then
     [[ -z "$reality_domain" ]] || warn "--domain 不用于 hybrid 方案，已忽略。"
     [[ -z "$server_address" ]] || warn "--address 仅用于 reality 方案，已忽略。"
     [[ -z "$cdn_mode" ]] || warn "hybrid 方案固定为下行经过 Cloudflare，--cdn 已忽略。"
-    [[ "$ech" != "true" ]] || info "hybrid 方案固定启用 ECH。"
+    if [[ "$ech" == "false" ]]; then
+      warn "hybrid 方案固定启用 ECH，--no-ech 已忽略。"
+    elif [[ "$ech" == "true" ]]; then
+      info "hybrid 方案固定启用 ECH。"
+    fi
     [[ "$vless_enc" != "off" ]] || warn "hybrid 方案固定启用 VLESS Encryption + Vision，--vless-enc off 已忽略。"
+    [[ "$xpadding_obfs" != "off" ]] || warn "hybrid 方案固定启用 XHTTP Padding 混淆，--xpadding-obfs off 已忽略。"
     reality_domain=""
-    # hybrid 是固定组合：下行走 CDN + ECH，VLESS 层启用 Encryption + Vision。
+    # hybrid 是固定组合：下行走 CDN + ECH，VLESS 层启用 Encryption + Vision，XHTTP 启用 Padding 混淆。
     cdn_mode="down"
     ech="true"
     vless_enc="on"
+    xpadding_obfs="on"
   else
     [[ -z "$server_address" ]] || warn "--address 仅用于 reality 方案，已忽略。"
+    if [[ "$ech" == "false" && "$ech_config_set" == "true" ]]; then
+      die "--no-ech 与 --ech-config 不能同时使用。"
+    fi
+    [[ "$ech_config_set" != "true" ]] || ech="true"
   fi
   info "安装方案：${mode}"
 }
@@ -390,7 +420,8 @@ MENU
 
   if [[ "$cdn_mode" == "none" ]]; then
     [[ -z "$cdn_address" ]] || die "--cdn-address 需要与 --cdn up 或 --cdn full 一起使用。"
-    [[ -z "$ech" ]] || die "--ech 需要与 --cdn up 或 --cdn full 一起使用。"
+    [[ -z "$ech" && "$ech_config_set" != "true" ]] ||
+      die "--ech/--no-ech/--ech-config 需要与 --cdn up 或 --cdn full 一起使用。"
   fi
 }
 
@@ -458,26 +489,29 @@ prompt_cdn_options() {
     if has_tty; then
       cat >/dev/tty <<'MENU'
 
-CDN 链接是否启用 ECH？启用后握手中只能看到 cloudflare-ech.com，看不到你的域名；
-但客户端必须支持 ECH，否则无法连接。
-  1. 否（默认）
-  2. 是
+CDN 链接是否启用 ECH？启用后握手中只能看到 cloudflare-ech.com，看不到你的域名，
+可避免 SNI 暴露触发举报；但客户端必须支持 ECH，否则无法连接。
+  1. 是（推荐，默认）
+  2. 否（兼容不支持 ECH 的客户端或网络）
 
 MENU
       while [[ -z "$ech" ]]; do
         read -r -p "请输入数字 [1-2，默认 1]: " choice </dev/tty
         case "$choice" in
-          "" | 1) ech="false" ;;
-          2) ech="true" ;;
+          "" | 1) ech="true" ;;
+          2) ech="false" ;;
           *) warn "请输入 1 或 2。" ;;
         esac
       done
     else
-      ech="false"
+      ech="true"
     fi
   fi
   if [[ "$ech" == "true" ]]; then
     validate_ech_config || die "ECH 配置格式不正确：${ech_config}"
+  fi
+  if [[ "$fingerprint" == "unsafe" ]]; then
+    warn "经过 CDN 时不建议使用 --fingerprint unsafe（原生 Go TLS/UA 更容易被识别）。"
   fi
 
   case "$cdn_mode" in
@@ -534,6 +568,21 @@ MENU
     info "启用 VLESS Encryption + Vision。"
   else
     vless_flow=""
+  fi
+}
+
+# 全部 XHTTP 方案默认启用 Padding 混淆，避免默认的 x_padding=XXXX… 请求/响应头特征。
+configure_xpadding_obfs() {
+  case "$xpadding_obfs" in
+    "") xpadding_obfs="on" ;;
+    on | off) ;;
+    *) die "--xpadding-obfs 只接受 on 或 off：${xpadding_obfs}" ;;
+  esac
+
+  if [[ "$xpadding_obfs" == "on" ]]; then
+    info "启用 XHTTP Padding 混淆（tokenish，随机自定义请求头）。"
+  else
+    info "已关闭 XHTTP Padding 混淆（使用默认 x_padding）。"
   fi
 }
 
@@ -853,7 +902,9 @@ download_geodata() {
 }
 
 generate_credentials() {
-  local key_output
+  local key_output r1 r2
+  local -a hdr_prefixes=(App Asset Client Ctx Device Edge Event Page Req Route Scope Site State Trace Ui View)
+  local -a hdr_suffixes=(Check Code Digest Hash Id Key Mark Meta Nonce Ref Seed Sig Stamp Tag Token Ver)
 
   uuid="$("$XRAY_BIN" uuid | tr -d '\r\n')"
   [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || die "UUID 生成失败。"
@@ -869,6 +920,12 @@ generate_credentials() {
   else
     xhttp_path="/$(openssl rand -hex 8)"
     [[ "$xhttp_path" =~ ^/[0-9a-f]{16}$ ]] || die "XHTTP 路径生成失败。"
+    if [[ "$xpadding_obfs" == "on" ]]; then
+      r1="$(openssl rand -hex 2)"
+      r2="$(openssl rand -hex 2)"
+      [[ "$r1" =~ ^[0-9a-f]{4}$ && "$r2" =~ ^[0-9a-f]{4}$ ]] || die "XHTTP Padding 请求头生成失败。"
+      xpadding_header="X-${hdr_prefixes[$((16#$r1 % ${#hdr_prefixes[@]}))]}-${hdr_suffixes[$((16#$r2 % ${#hdr_suffixes[@]}))]}"
+    fi
   fi
 
   if [[ "$vless_enc" == "on" ]]; then
@@ -961,10 +1018,20 @@ EOF
 }
 
 xhttp_inbounds_json() {
-  local flow_line=""
+  local flow_line="" extra_block=""
 
   [[ -z "$vless_flow" ]] || flow_line=",
             \"flow\": \"${vless_flow}\""
+  # 放进 extra 与客户端保持一致，也避免日后在 xhttpSettings 里新增 extra 字段时覆盖外层配置。
+  if [[ "$xpadding_obfs" == "on" ]]; then
+    extra_block=",
+          \"extra\": {
+            \"xPaddingObfsMode\": true,
+            \"xPaddingMethod\": \"tokenish\",
+            \"xPaddingPlacement\": \"header\",
+            \"xPaddingHeader\": \"${xpadding_header}\"
+          }"
+  fi
   # Caddy 转发时总会加上 X-Forwarded-Proto，并用自己看到的来源覆盖 X-Forwarded-For；
   # Xray 只监听本机，请求必经 Caddy。据此信任 XFF，日志里记录真实来源，也不会每个请求都报警告。
   cat <<EOF
@@ -985,7 +1052,7 @@ xhttp_inbounds_json() {
         "network": "xhttp",
         "xhttpSettings": {
           "path": "${xhttp_path}",
-          "mode": "auto"
+          "mode": "auto"${extra_block}
         },
         "sockopt": {
           "trustedXForwardedFor": ["X-Forwarded-Proto"]
@@ -1279,33 +1346,46 @@ print_reality_result() {
   print_status_hint xray
 }
 
-# 用法：download_extra_json <split|split-cdn>
+# 用法：xhttp_extra_json <split|split-cdn|single>
 # split：下行直连下行域名；split-cdn：下行经 CDN 连接下行域名（hybrid），带 Host、可选 ECH，
-# 并固定用 IPv4 连接 Cloudflare。
-download_extra_json() {
-  local address="$down_domain" tls_extra="" xhttp_extra="" sockopt=""
+# 并固定用 IPv4 连接 Cloudflare；single：上下行同域（仅在启用 Padding 混淆时输出 extra）。
+# 服务端只有一个 xhttp-in 入站，启用 Padding 混淆时上行与下行 downloadSettings 都必须带上一致参数。
+xhttp_extra_json() {
+  local layout="$1" address="$down_domain" tls_extra="" xhttp_extra="" sockopt=""
+  local obfs_fields="" top_prefix=""
 
-  if [[ "$1" == "split-cdn" ]]; then
+  if [[ "$xpadding_obfs" == "on" ]]; then
+    obfs_fields="\"xPaddingObfsMode\":true,\"xPaddingMethod\":\"tokenish\",\"xPaddingPlacement\":\"header\",\"xPaddingHeader\":\"${xpadding_header}\""
+    top_prefix="${obfs_fields},"
+  fi
+
+  if [[ "$layout" == "single" ]]; then
+    [[ -n "$obfs_fields" ]] || return 0
+    printf '{%s}' "$obfs_fields"
+    return 0
+  fi
+
+  if [[ "$layout" == "split-cdn" ]]; then
     address="${cdn_address:-$down_domain}"
     [[ "$ech" != "true" ]] || tls_extra=",\"echConfigList\":\"${ech_config}\""
     xhttp_extra=",\"host\":\"${down_domain}\""
     sockopt=",\"sockopt\":{\"domainStrategy\":\"UseIPv4\"}"
   fi
+  [[ -z "$obfs_fields" ]] || xhttp_extra+=",${obfs_fields}"
   # 显式写出指纹：Xray 系客户端留空时默认 chrome，mihomo 留空时却是原生 Go TLS。
-  printf '{"downloadSettings":{"address":"%s","port":%s,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"%s","alpn":["h2"],"fingerprint":"%s"%s},"xhttpSettings":{"path":"%s"%s}%s}}' \
-    "$address" "$PORT" "$down_domain" "$fingerprint" "$tls_extra" "$xhttp_path" "$xhttp_extra" "$sockopt"
+  printf '{%s"downloadSettings":{"address":"%s","port":%s,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"%s","alpn":["h2"],"fingerprint":"%s"%s},"xhttpSettings":{"path":"%s"%s}%s}}' \
+    "$top_prefix" "$address" "$PORT" "$down_domain" "$fingerprint" "$tls_extra" "$xhttp_path" "$xhttp_extra" "$sockopt"
 }
 
 # 用法：xhttp_link <连接地址> <XHTTP 模式> <备注> <split|split-cdn|single> [额外查询参数]
 # split / split-cdn 通过 extra.downloadSettings 让下行改走下行域名；single 上下行都走上行域名。
 xhttp_link() {
   local address="$1" link_mode="$2" name="$3" layout="$4" extra_query="${5:-}"
-  local extra_param="" flow_param=""
+  local extra_json="" extra_param="" flow_param=""
 
   [[ "$address" == *:* ]] && address="[${address}]"
-  case "$layout" in
-    split | split-cdn) extra_param="&extra=$(urlencode "$(download_extra_json "$layout")")" ;;
-  esac
+  extra_json="$(xhttp_extra_json "$layout")"
+  [[ -z "$extra_json" ]] || extra_param="&extra=$(urlencode "$extra_json")"
   [[ -z "$vless_flow" ]] || flow_param="&flow=${vless_flow}"
   printf 'vless://%s@%s:%s?encryption=%s%s&security=tls&sni=%s%s&alpn=h2&fp=%s&type=xhttp&path=%s&mode=%s%s#%s' \
     "$uuid" "$address" "$PORT" "$(urlencode "$vless_encryption")" "$flow_param" "$up_domain" \
@@ -1376,6 +1456,9 @@ print_xhttp_result() {
   printf '端口：%s\n' "$PORT"
   printf 'UUID：%s\n' "$uuid"
   printf 'XHTTP 路径：%s\n' "$xhttp_path"
+  if [[ "$xpadding_obfs" == "on" ]]; then
+    printf 'XHTTP Padding 混淆：已启用（请求头 %s，tokenish）\n' "$xpadding_header"
+  fi
   printf '客户端指纹：%s\n' "$fingerprint"
   if [[ "$vless_encryption" != "none" ]]; then
     printf 'VLESS Encryption（客户端）：%s\n' "$vless_encryption"
@@ -1418,12 +1501,18 @@ print_xhttp_result() {
       printf '主链接（将 %s 切换为橙云后使用）：\n%s\n\n' "$down_domain" "$main_link"
       printf '测试链接（下行不带 ECH；切换橙云前上下行都直连本机，用于确认服务端正常）：\n%s\n\n' "$direct_link"
       print_cdn_checklist
-      printf '  客户端要求：较新的 Xray 内核（需支持 VLESS Encryption、XHTTP 上的 Vision、ECH 和 downloadSettings）；\n'
+      printf '  客户端要求：较新的 Xray 内核（需支持 VLESS Encryption、XHTTP 上的 Vision、Padding 混淆、ECH 和 downloadSettings）；\n'
       printf '  客户端所在网络需同时有 IPv4 和 IPv6。\n\n'
       ;;
   esac
-  if [[ "$mode" == "xhttp" && "$vless_enc" == "on" ]]; then
-    printf '客户端要求：所有链接都启用了 VLESS Encryption + Vision，需要较新的 Xray 内核。\n\n'
+  if [[ "$mode" == "xhttp" ]]; then
+    if [[ "$vless_enc" == "on" && "$xpadding_obfs" == "on" ]]; then
+      printf '客户端要求：所有链接都启用了 VLESS Encryption + Vision 和 XHTTP Padding 混淆，需要较新的 Xray 内核。\n\n'
+    elif [[ "$vless_enc" == "on" ]]; then
+      printf '客户端要求：所有链接都启用了 VLESS Encryption + Vision，需要较新的 Xray 内核。\n\n'
+    elif [[ "$xpadding_obfs" == "on" ]]; then
+      printf '客户端要求：所有链接都启用了 XHTTP Padding 混淆，需要较新的 Xray 内核（旧客户端可加 --xpadding-obfs off 重装）。\n\n'
+    fi
   fi
   printf 'Xray 配置：%s\n' "$CONFIG_FILE"
   printf 'Caddy 配置：%s\n' "$CADDY_FILE"
@@ -1454,6 +1543,7 @@ main() {
     prompt_xhttp_domains
     prompt_cdn_options
     prompt_vless_enc
+    configure_xpadding_obfs
   fi
   check_ports
   confirm_overwrite

@@ -99,16 +99,18 @@ REALITY：
 XHTTP：
 
 - 证书没签下来，通常是 DNS 没生效，或 80 / 443 入站没放行；
-- 客户端是否支持 XHTTP 和 `extra.downloadSettings`；在 mihomo 中手动配置时，是否设置了
-  `client-fingerprint`，并与链接里的 `fp` 一致；
+- 客户端是否支持 XHTTP、Padding 混淆（`xPaddingObfsMode`）和 `extra.downloadSettings`；若服务端
+  Xray 日志出现 `invalid padding`（HTTP 400），通常是客户端内核过老不支持 Padding 混淆，或手动配置时
+  漏掉了 `extra` / `downloadSettings.xhttpSettings` 中的混淆字段；旧客户端可以用 `--xpadding-obfs off`
+  重装；在 mihomo 中手动配置时，还需要设置 `client-fingerprint` 与链接里的 `fp` 一致；
 - 链接里有 `encryption=mlkem768…` 时，客户端内核是否足够新。旧客户端可以用 `--vless-enc off` 重装。
 
 经过 Cloudflare 时：
 
 - SSL 模式是 Flexible 会导致重定向循环，应改为 Full (strict)；
 - Bot Fight Mode 或 WAF 拦截 POST 请求时，会返回 403 或质询页；
-- 启用 ECH 时，确认客户端支持 ECH、能访问 DoH 地址（默认 `dns.alidns.com`），并且 Cloudflare 的 ECH
-  开关已打开。可以删掉链接里的 `ech` 参数对比测试；
+- 经过 CDN 时默认启用 ECH：确认客户端支持 ECH、能访问 DoH 地址（默认 `dns.alidns.com`），并且
+  Cloudflare 的 ECH 开关已打开。可以删掉链接里的 `ech` 参数对比测试，或用 `--no-ech` 重装；
 - 把模式改成 `stream-up` 或 `stream-one` 后，需要打开 Cloudflare 的 gRPC 开关。
 
 hybrid：
