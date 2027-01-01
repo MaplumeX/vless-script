@@ -22,6 +22,7 @@ readonly XHTTP_LOCAL_PORT="30001"
 readonly VISION_FLOW="xtls-rprx-vision"
 readonly DEFAULT_ECH_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 readonly FINGERPRINTS="chrome firefox safari ios android edge 360 qq random randomized randomizednoalpn unsafe"
+readonly REALITY_FINGERPRINTS="chrome firefox safari ios android edge 360 qq random randomized randomizednoalpn"
 
 mode=""
 reality_domain=""
@@ -29,12 +30,15 @@ up_domain=""
 down_domain=""
 server_address=""
 fingerprint="chrome"
+fingerprint_set="false"
 alpn=""
 up_alpn=""
 down_alpn=""
 cdn_mode=""
 cdn_address=""
 ech=""
+ech_on_cli="false"
+ech_off_cli="false"
 ech_config="$DEFAULT_ECH_CONFIG"
 ech_config_set="false"
 site_domains=()
@@ -47,12 +51,59 @@ vless_decryption="none"
 vless_encryption="none"
 vless_flow=""
 public_ipv6=""
+detected_ipv4=""
+detected_ipv6=""
+public_ips_probed="false"
+
+# CLI 显式传参标记（用于严格冲突校验与区分交互输入）
+mode_cli="false"
+domain_cli="false"
+up_domain_cli="false"
+down_domain_cli="false"
+address_cli="false"
+cdn_mode_cli="false"
+cdn_address_cli="false"
+vless_enc_cli="false"
+xpadding_obfs_cli="false"
+alpn_cli="false"
+up_alpn_cli="false"
+down_alpn_cli="false"
+skip_https_check_cli="false"
+
+# 运行控制开关
 force="false"
+force_xray="false"
+force_caddy="false"
 non_interactive="false"
 skip_https_check="false"
-cli_configured="false"
+check_only="false"
+json_output="false"
+json_emitted="false"
+
+# 预检与结果状态
 apt_updated="false"
 init_system=""
+existing_xray="false"
+existing_caddy="none"
+non_empty_site_dirs=()
+preflight_blockers=()
+collected_warnings=()
+reality_target_check="skipped"
+reality_tls_ping_status="skipped"
+udp_443_listening="unknown"
+declare -A https_status=()
+
+# 生成的凭据与链接
+uuid=""
+private_key=""
+public_key=""
+short_id=""
+xhttp_path=""
+link_types=()
+link_names=()
+link_uris=()
+
+# 临时文件
 installer_tmp=""
 config_tmp=""
 config_tmp_dir=""
@@ -70,45 +121,133 @@ cleanup() {
 }
 trap cleanup EXIT
 
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+json_string() {
+  printf '"%s"' "$(json_escape "$1")"
+}
+
+json_nullable_string() {
+  if [[ -n "$1" ]]; then
+    json_string "$1"
+  else
+    printf 'null'
+  fi
+}
+
+json_bool() {
+  if [[ "$1" == "true" ]]; then
+    printf 'true'
+  else
+    printf 'false'
+  fi
+}
+
+json_string_array() {
+  local first="true" item
+  printf '['
+  for item in "$@"; do
+    [[ "$first" == "true" ]] || printf ','
+    first="false"
+    json_string "$item"
+  done
+  printf ']'
+}
+
+current_action() {
+  if [[ "$check_only" == "true" ]]; then
+    printf 'check'
+  else
+    printf 'install'
+  fi
+}
+
 info() {
-  printf '\033[1;34m[信息]\033[0m %s\n' "$*"
+  if [[ "$json_output" == "true" ]]; then
+    printf '[信息] %s\n' "$*" >&2
+  else
+    printf '\033[1;34m[信息]\033[0m %s\n' "$*"
+  fi
 }
 
 warn() {
-  printf '\033[1;33m[提醒]\033[0m %s\n' "$*" >&2
+  collected_warnings+=("$*")
+  if [[ "$json_output" == "true" ]]; then
+    printf '[提醒] %s\n' "$*" >&2
+  else
+    printf '\033[1;33m[提醒]\033[0m %s\n' "$*" >&2
+  fi
 }
 
 die() {
-  printf '\033[1;31m[错误]\033[0m %s\n' "$*" >&2
+  local msg="$*"
+  if [[ "$json_output" == "true" ]]; then
+    printf '[错误] %s\n' "$msg" >&2
+    if [[ "$json_emitted" != "true" ]]; then
+      json_emitted="true"
+      printf '{"action":%s,"ok":false,"error":%s}\n' \
+        "$(json_string "$(current_action)")" \
+        "$(json_string "$msg")"
+    fi
+  else
+    printf '\033[1;31m[错误]\033[0m %s\n' "$msg" >&2
+  fi
   exit 1
+}
+
+run_cmd() {
+  if [[ "$json_output" == "true" ]]; then
+    "$@" >&2
+  else
+    "$@"
+  fi
 }
 
 usage() {
   cat <<'EOF'
 用法：
   sudo bash install.sh
-  sudo bash install.sh --mode reality --domain example.com [--address 203.0.113.10] [--force]
-  sudo bash install.sh --mode xhttp --up-domain up.example.com --down-domain down.example.com
+  sudo bash install.sh --non-interactive --mode reality --domain example.com
+                       [--address 203.0.113.10] [--fingerprint chrome] [--force]
+  sudo bash install.sh --non-interactive --mode xhttp --up-domain up.example.com --down-domain down.example.com
                        [--cdn up [--cdn-address 104.16.0.1] [--no-ech]] [--vless-enc on|off]
-                       [--xpadding-obfs on|off] [--alpn h2|h3] [--force]
-  sudo bash install.sh --mode xhttp --cdn full --domain cdn.example.com
+                       [--xpadding-obfs on|off] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
+                       [--fingerprint chrome] [--skip-https-check] [--force]
+  sudo bash install.sh --non-interactive --mode xhttp --cdn full --domain cdn.example.com
                        [--cdn-address 104.16.0.1] [--no-ech] [--vless-enc on|off]
-                       [--xpadding-obfs on|off] [--alpn h2|h3] [--force]
-  sudo bash install.sh --mode hybrid --up-domain up.example.com --down-domain down.example.com
-                       [--cdn-address 104.16.0.1] [--alpn h2|h3] [--force]
+                       [--xpadding-obfs on|off] [--alpn h2|h3] [--skip-https-check] [--force]
+  sudo bash install.sh --non-interactive --mode hybrid --up-domain up.example.com --down-domain down.example.com
+                       [--cdn-address 104.16.0.1] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
+                       [--skip-https-check] [--force]
+  sudo bash install.sh --check --non-interactive [--json] --mode <reality|xhttp|hybrid> ...
 
 参数：
   -m, --mode           安装方案：reality（VLESS + REALITY + Vision）、
                        xhttp（VLESS + XHTTP + TLS，Caddy 前置）或
                        hybrid（VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，
                        下行 IPv4 经 Cloudflare + ECH）
-  -d, --domain         REALITY 伪装站点域名；--cdn full 时为经过 Cloudflare 的那个域名
+  -d, --domain         REALITY 伪装站点域名；xhttp 且 --cdn full 时为经过 Cloudflare 的域名
                        （不要带协议、端口或路径）
   -a, --address        REALITY 模式下客户端连接的服务器公网 IP 或域名；默认自动探测
       --up-domain      xhttp / hybrid 的上行域名（需解析到本机；hybrid 只配 AAAA）
       --down-domain    xhttp / hybrid 的下行域名（需解析到本机，且与上行域名不同；
                        hybrid 只配 A，安装后切换为橙云）
-      --cdn            XHTTP 模式的 CDN（Cloudflare）方式：
+      --cdn            xhttp 模式的 CDN（Cloudflare）方式：
                          none  两个域名都直连（默认）
                          up    上行域名经过 CDN、下行域名直连，另输出全程 CDN 应急链接
                          full  只用一个域名，上下行都经过 CDN
@@ -124,27 +263,36 @@ usage() {
       --xpadding-obfs  xhttp 方案是否启用 XHTTP 混淆（on / off，默认 on）；
                        用随机请求头和 tokenish 替换默认的 x_padding=XXXX…，
                        并把 URL 中的 Session ID 和 Seq 移入随机请求头。
-                       所有链接一起生效，需要较新的 Xray 内核。hybrid 固定启用
+                       所有链接一起生效，需要较新的 Xray 内核（2026-07+）。hybrid 固定启用
       --fingerprint    写入导入链接的客户端 TLS 指纹，默认 chrome；可选 chrome、firefox、
                        safari、ios、android、edge、360、qq、random、randomized、
-                       randomizednoalpn，以及仅 xhttp 方案可用的 unsafe（原生 Go TLS）
+                       randomizednoalpn，以及仅 xhttp / hybrid 可用的 unsafe（原生 Go TLS，
+                       经过 CDN 时不建议）
       --alpn           xhttp / hybrid 客户端连接的 ALPN（h2 或 h3，默认 h2），同时作用于上行和下行；
                        h3 走 HTTP/3（QUIC / UDP 443），uTLS 指纹对 h3 连接不生效
       --up-alpn        仅设置上行连接的 ALPN（h2 或 h3），覆盖 --alpn
-      --down-alpn      仅设置下行连接的 ALPN（h2 或 h3），覆盖 --alpn；--cdn full 时忽略
-  -f, --force          无交互覆盖已有 Xray / Caddy 配置
+      --down-alpn      仅设置下行连接的 ALPN（h2 或 h3），覆盖 --alpn；--cdn full 时不可用
+  -f, --force          无交互覆盖已有 Xray 配置与非本脚本生成的 Caddy 配置（不保留备份）
+      --force-xray     仅允许无交互覆盖已有 Xray 配置（保留对非托管 Caddy 配置的保护）
+      --force-caddy    仅允许无交互覆盖非本脚本生成的 Caddy 配置
       --non-interactive
                        禁止所有交互提示（适合脚本或 AI agent）；未指定的可选参数采用默认值，
-                       缺少必填参数或已有配置且未指定 --force 时直接报错退出
+                       缺少必填参数或存在未授权覆盖时直接报错退出
+      --check          只读预检模式：仅校验参数、端口占用、已有配置、公网 IPv6 与 DNS 等，
+                       不安装软件包，也不修改任何配置或服务状态
+      --json           以单个 JSON 对象输出预检或安装结果到 stdout（日志输出到 stderr），
+                       自动启用 --non-interactive（适合脚本或 AI agent）
       --skip-https-check
                        跳过安装完成后等待 Caddy HTTPS 证书就绪的检查（仅 xhttp / hybrid）
   -h, --help           显示帮助
 
-未指定 --mode 时：给出 --cdn、--up-domain 或 --down-domain 视为 xhttp，
-只给出 --domain 视为 reality，否则在终端中显示菜单供选择。通过命令行指定方案或域名参数时，
-未传的可选参数默认采用默认值，不再弹出选择菜单。hybrid 需要显式指定
---mode hybrid 或在菜单中选择；它固定启用 VLESS Encryption、Vision、XHTTP Padding 混淆
-和 ECH，不接受 --cdn、--no-ech、--vless-enc off 和 --xpadding-obfs off。
+交互与非交互说明：
+  - 在交互终端中且未传 --non-interactive / --json 时，脚本运行交互向导：命令行已显式
+    传入的参数直接采用，其余参数按向导询问；随后提供“修改高级选项”入口与配置总览确认。
+  - 传入 --non-interactive（或 --json、或在无终端环境下）时，绝不弹出任何交互提示，
+    未传的可选参数采用默认值。
+  - 与当前方案冲突的参数（如 reality 传入 XHTTP 参数，或 hybrid 传入 --cdn、--no-ech、
+    --vless-enc off、--xpadding-obfs off）会直接报错退出，不会静默忽略。
 EOF
 }
 
@@ -152,98 +300,134 @@ while (($# > 0)); do
   case "$1" in
     -m | --mode)
       (($# >= 2)) || die "$1 缺少参数"
-      mode="$2"
-      cli_configured="true"
+      mode="$(trim "$2")"
+      mode="${mode,,}"
+      mode_cli="true"
       shift 2
       ;;
     -d | --domain)
       (($# >= 2)) || die "$1 缺少参数"
-      reality_domain="$2"
-      cli_configured="true"
+      reality_domain="$(trim "$2")"
+      domain_cli="true"
       shift 2
       ;;
     -a | --address)
       (($# >= 2)) || die "$1 缺少参数"
-      server_address="$2"
+      server_address="$(trim "$2")"
+      address_cli="true"
       shift 2
       ;;
     --up-domain)
       (($# >= 2)) || die "$1 缺少参数"
-      up_domain="$2"
-      cli_configured="true"
+      up_domain="$(trim "$2")"
+      up_domain_cli="true"
       shift 2
       ;;
     --down-domain)
       (($# >= 2)) || die "$1 缺少参数"
-      down_domain="$2"
-      cli_configured="true"
+      down_domain="$(trim "$2")"
+      down_domain_cli="true"
       shift 2
       ;;
     --cdn)
       (($# >= 2)) || die "$1 缺少参数"
-      cdn_mode="${2,,}"
-      cli_configured="true"
+      cdn_mode="$(trim "$2")"
+      cdn_mode="${cdn_mode,,}"
+      cdn_mode_cli="true"
       shift 2
       ;;
     --cdn-address)
       (($# >= 2)) || die "$1 缺少参数"
-      cdn_address="$2"
+      cdn_address="$(trim "$2")"
+      cdn_address_cli="true"
       shift 2
       ;;
     --ech)
+      ech_on_cli="true"
       ech="true"
       shift
       ;;
     --no-ech)
+      ech_off_cli="true"
       ech="false"
       shift
       ;;
     --ech-config)
       (($# >= 2)) || die "$1 缺少参数"
       ech_config_set="true"
-      ech_config="$2"
+      ech_config="$(trim "$2")"
       shift 2
       ;;
     --vless-enc)
       (($# >= 2)) || die "$1 缺少参数"
-      vless_enc="${2,,}"
+      vless_enc="$(trim "$2")"
+      vless_enc="${vless_enc,,}"
+      vless_enc_cli="true"
       shift 2
       ;;
     --xpadding-obfs)
       (($# >= 2)) || die "$1 缺少参数"
-      xpadding_obfs="${2,,}"
+      xpadding_obfs="$(trim "$2")"
+      xpadding_obfs="${xpadding_obfs,,}"
+      xpadding_obfs_cli="true"
       shift 2
       ;;
     --fingerprint)
       (($# >= 2)) || die "$1 缺少参数"
-      fingerprint="${2,,}"
+      fingerprint="$(trim "$2")"
+      fingerprint="${fingerprint,,}"
+      fingerprint_set="true"
       shift 2
       ;;
     --alpn)
       (($# >= 2)) || die "$1 缺少参数"
-      alpn="${2,,}"
+      alpn="$(trim "$2")"
+      alpn="${alpn,,}"
+      alpn_cli="true"
       shift 2
       ;;
     --up-alpn)
       (($# >= 2)) || die "$1 缺少参数"
-      up_alpn="${2,,}"
+      up_alpn="$(trim "$2")"
+      up_alpn="${up_alpn,,}"
+      up_alpn_cli="true"
       shift 2
       ;;
     --down-alpn)
       (($# >= 2)) || die "$1 缺少参数"
-      down_alpn="${2,,}"
+      down_alpn="$(trim "$2")"
+      down_alpn="${down_alpn,,}"
+      down_alpn_cli="true"
       shift 2
       ;;
     -f | --force)
       force="true"
       shift
       ;;
+    --force-xray)
+      force_xray="true"
+      shift
+      ;;
+    --force-caddy)
+      force_caddy="true"
+      shift
+      ;;
     --non-interactive)
+      non_interactive="true"
+      shift
+      ;;
+    --check)
+      check_only="true"
+      shift
+      ;;
+    --json)
+      json_output="true"
       non_interactive="true"
       shift
       ;;
     --skip-https-check)
       skip_https_check="true"
+      skip_https_check_cli="true"
       shift
       ;;
     -h | --help)
@@ -256,12 +440,19 @@ while (($# > 0)); do
   esac
 done
 
+normalize_domain() {
+  local d
+  d="$(trim "$1")"
+  d="${d%.}"
+  printf '%s' "${d,,}"
+}
+
 validate_domain() {
   local domain="$1"
   local label
   local -a labels
 
-  [[ ${#domain} -le 253 ]] || return 1
+  [[ -n "$domain" && ${#domain} -le 253 ]] || return 1
   [[ "$domain" == *.* ]] || return 1
   [[ "$domain" != *..* ]] || return 1
   [[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
@@ -284,16 +475,37 @@ validate_address() {
 
 # 固定的 base64 ECHConfigList，或“域名+DoH 地址”/DNS 服务器地址形式。
 validate_ech_config() {
+  local cfg="${1:-$ech_config}"
   local pattern='^[A-Za-z0-9+/=:._~%?&-]+$'
-  [[ -n "$ech_config" && ${#ech_config} -le 2048 && "$ech_config" =~ $pattern ]]
+  [[ -n "$cfg" && ${#cfg} -le 2048 && "$cfg" =~ $pattern ]]
+}
+
+validate_fingerprint_value() {
+  local fp="$1"
+  [[ " ${FINGERPRINTS} " == *" ${fp} "* ]] || return 1
+  if [[ "$mode" == "reality" && "$fp" == "unsafe" ]]; then
+    return 2
+  fi
+  return 0
 }
 
 validate_fingerprint() {
-  [[ " ${FINGERPRINTS} " == *" ${fingerprint} "* ]] ||
+  local rc=0
+  validate_fingerprint_value "$fingerprint" || rc=$?
+  if ((rc == 1)); then
     die "不支持的指纹：${fingerprint}（可选：${FINGERPRINTS}）"
-  if [[ "$mode" == "reality" && "$fingerprint" == "unsafe" ]]; then
+  elif ((rc == 2)); then
     die "REALITY 依赖 uTLS，不能使用 unsafe 指纹。"
   fi
+}
+
+validate_alpn_value() {
+  local flag="$1" val="$2"
+
+  case "$val" in
+    "" | h2 | h3) ;;
+    *) die "${flag} 只接受 h2 或 h3：${val}" ;;
+  esac
 }
 
 has_tty() {
@@ -301,9 +513,8 @@ has_tty() {
   { : </dev/tty && : >/dev/tty; } 2>/dev/null
 }
 
-# 命令行已经指定方案/域名时，未传的可选参数直接走默认值，不再弹窗追问。
-can_prompt_optional() {
-  [[ "$cli_configured" != "true" ]] && has_tty
+is_interactive() {
+  has_tty
 }
 
 require_tty_or_die() {
@@ -312,6 +523,22 @@ require_tty_or_die() {
     die "非交互模式：${hint}"
   fi
   has_tty || die "无法读取交互输入；${hint}"
+}
+
+prompt_read() {
+  local __var="$1" __prompt="$2" __input=""
+  printf '%s' "$__prompt" >/dev/tty
+  IFS= read -r __input </dev/tty || die "读取交互输入失败。"
+  __input="$(trim "$__input")"
+  printf -v "$__var" '%s' "$__input"
+}
+
+can_overwrite_xray() {
+  [[ "$force" == "true" || "$force_xray" == "true" ]]
+}
+
+can_overwrite_caddy() {
+  [[ "$force" == "true" || "$force_caddy" == "true" ]]
 }
 
 urlencode() {
@@ -352,14 +579,21 @@ detect_init_system() {
 select_mode() {
   local choice=""
 
+  if [[ "$ech_on_cli" == "true" && "$ech_off_cli" == "true" ]]; then
+    die "--ech 与 --no-ech 不能同时使用。"
+  fi
+  if [[ "$ech_off_cli" == "true" && "$ech_config_set" == "true" ]]; then
+    die "--no-ech 与 --ech-config 不能同时使用。"
+  fi
+
   if [[ -n "$mode" ]]; then
     case "$mode" in
       reality | xhttp | hybrid) ;;
       *) die "未知安装方案：${mode}（可选 reality、xhttp 或 hybrid）" ;;
     esac
-  elif [[ -n "$cdn_mode" || -n "$up_domain" || -n "$down_domain" ]]; then
+  elif [[ "$cdn_mode_cli" == "true" || "$up_domain_cli" == "true" || "$down_domain_cli" == "true" ]]; then
     mode="xhttp"
-  elif [[ -n "$reality_domain" ]]; then
+  elif [[ "$domain_cli" == "true" ]]; then
     mode="reality"
   else
     require_tty_or_die "请使用 --mode 指定安装方案。"
@@ -373,7 +607,7 @@ select_mode() {
 
 EOF
     while [[ -z "$mode" ]]; do
-      read -r -p "请输入数字 [1-3]: " choice </dev/tty
+      prompt_read choice "请输入数字 [1-3]: "
       case "$choice" in
         1) mode="reality" ;;
         2) mode="xhttp" ;;
@@ -383,57 +617,71 @@ EOF
     done
   fi
 
+  # 严格校验与当前方案冲突的显式 CLI 参数，绝不静默忽略。
   if [[ "$mode" == "reality" ]]; then
-    [[ -z "$up_domain" && -z "$down_domain" ]] ||
-      warn "--up-domain/--down-domain 仅用于 xhttp 方案，已忽略。"
-    [[ -z "$cdn_mode" && -z "$cdn_address" && -z "$ech" && "$ech_config_set" != "true" && -z "$vless_enc" && -z "$xpadding_obfs" ]] ||
-      warn "--cdn/--cdn-address/--ech/--no-ech/--ech-config/--vless-enc/--xpadding-obfs 仅用于 xhttp 方案，已忽略。"
-    [[ -z "$alpn" && -z "$up_alpn" && -z "$down_alpn" ]] ||
-      warn "--alpn/--up-alpn/--down-alpn 仅用于 xhttp / hybrid 方案，已忽略。"
-    [[ "$skip_https_check" != "true" ]] ||
-      warn "--skip-https-check 仅用于 xhttp / hybrid 方案，已忽略。"
-    cdn_mode=""
-    cdn_address=""
-    ech=""
-    ech_config_set="false"
-    vless_enc=""
-    xpadding_obfs=""
-    alpn=""
-    up_alpn=""
-    down_alpn=""
-    skip_https_check="false"
-  elif [[ "$mode" == "hybrid" ]]; then
-    [[ -z "$reality_domain" ]] || warn "--domain 不用于 hybrid 方案，已忽略。"
-    [[ -z "$server_address" ]] || warn "--address 仅用于 reality 方案，已忽略。"
-    [[ -z "$cdn_mode" ]] || warn "hybrid 方案固定为下行经过 Cloudflare，--cdn 已忽略。"
-    if [[ "$ech" == "false" ]]; then
-      warn "hybrid 方案固定启用 ECH，--no-ech 已忽略。"
-    elif [[ "$ech" == "true" ]]; then
-      info "hybrid 方案固定启用 ECH。"
+    local -a bad_flags=()
+    [[ "$up_domain_cli" != "true" ]] || bad_flags+=(--up-domain)
+    [[ "$down_domain_cli" != "true" ]] || bad_flags+=(--down-domain)
+    [[ "$cdn_mode_cli" != "true" ]] || bad_flags+=(--cdn)
+    [[ "$cdn_address_cli" != "true" ]] || bad_flags+=(--cdn-address)
+    [[ "$ech_on_cli" != "true" ]] || bad_flags+=(--ech)
+    [[ "$ech_off_cli" != "true" ]] || bad_flags+=(--no-ech)
+    [[ "$ech_config_set" != "true" ]] || bad_flags+=(--ech-config)
+    [[ "$vless_enc_cli" != "true" ]] || bad_flags+=(--vless-enc)
+    [[ "$xpadding_obfs_cli" != "true" ]] || bad_flags+=(--xpadding-obfs)
+    [[ "$alpn_cli" != "true" ]] || bad_flags+=(--alpn)
+    [[ "$up_alpn_cli" != "true" ]] || bad_flags+=(--up-alpn)
+    [[ "$down_alpn_cli" != "true" ]] || bad_flags+=(--down-alpn)
+    [[ "$skip_https_check_cli" != "true" ]] || bad_flags+=(--skip-https-check)
+    if ((${#bad_flags[@]} > 0)); then
+      die "reality 方案不接受以下参数：${bad_flags[*]}"
     fi
-    [[ "$vless_enc" != "off" ]] || warn "hybrid 方案固定启用 VLESS Encryption + Vision，--vless-enc off 已忽略。"
-    [[ "$xpadding_obfs" != "off" ]] || warn "hybrid 方案固定启用 XHTTP Padding 混淆，--xpadding-obfs off 已忽略。"
-    reality_domain=""
-    # hybrid 是固定组合：下行走 CDN + ECH，VLESS 层启用 Encryption + Vision，XHTTP 启用 Padding 混淆。
+  elif [[ "$mode" == "hybrid" ]]; then
+    local -a bad_flags=()
+    [[ "$domain_cli" != "true" ]] || bad_flags+=(--domain)
+    [[ "$address_cli" != "true" ]] || bad_flags+=(--address)
+    [[ "$cdn_mode_cli" != "true" ]] || bad_flags+=(--cdn)
+    [[ "$ech_off_cli" != "true" ]] || bad_flags+=(--no-ech)
+    if [[ "$vless_enc_cli" == "true" ]]; then
+      case "$vless_enc" in
+        on) ;;
+        off) bad_flags+=("--vless-enc off") ;;
+        *) die "--vless-enc 只接受 on 或 off：${vless_enc}" ;;
+      esac
+    fi
+    if [[ "$xpadding_obfs_cli" == "true" ]]; then
+      case "$xpadding_obfs" in
+        on) ;;
+        off) bad_flags+=("--xpadding-obfs off") ;;
+        *) die "--xpadding-obfs 只接受 on 或 off：${xpadding_obfs}" ;;
+      esac
+    fi
+    if ((${#bad_flags[@]} > 0)); then
+      die "hybrid 方案固定为下行经 Cloudflare + ECH，并固定启用 VLESS Encryption + Vision 与 XHTTP 混淆，不接受：${bad_flags[*]}"
+    fi
     cdn_mode="down"
     ech="true"
     vless_enc="on"
     xpadding_obfs="on"
   else
-    [[ -z "$server_address" ]] || warn "--address 仅用于 reality 方案，已忽略。"
-    if [[ "$ech" == "false" && "$ech_config_set" == "true" ]]; then
-      die "--no-ech 与 --ech-config 不能同时使用。"
-    fi
+    [[ "$address_cli" != "true" ]] || die "xhttp 方案不接受 --address（仅用于 reality 方案）。"
     [[ "$ech_config_set" != "true" ]] || ech="true"
   fi
+
   info "安装方案：${mode}"
 }
 
 prompt_domain() {
+  if [[ "$domain_cli" == "true" ]]; then
+    reality_domain="$(normalize_domain "$reality_domain")"
+    validate_domain "$reality_domain" || die "REALITY 域名格式不正确：${reality_domain}"
+    return 0
+  fi
+
   while [[ -z "$reality_domain" ]]; do
     require_tty_or_die "请使用 --domain 指定 REALITY 域名。"
-    read -r -p "请输入 REALITY 伪装域名（例如 www.example.com）: " reality_domain </dev/tty
-    reality_domain="${reality_domain%.}"
+    prompt_read reality_domain "请输入 REALITY 伪装域名（例如 www.example.com）: "
+    reality_domain="$(normalize_domain "$reality_domain")"
     if ! validate_domain "$reality_domain"; then
       warn "域名格式不正确，请不要包含 https://、端口或路径。"
       reality_domain=""
@@ -441,20 +689,27 @@ prompt_domain() {
   done
 }
 
-# 用法：prompt_xhttp_domain <变量名> <提示文字> <对应的命令行参数>
+# 用法：prompt_xhttp_domain <变量名> <提示文字> <对应的命令行参数> <是否由 CLI 传入>
 prompt_xhttp_domain() {
-  local var_name="$1" prompt="$2" flag="$3" value="${!1}"
+  local var_name="$1" prompt="$2" flag="$3" from_cli="$4" value="${!1}"
+
+  if [[ "$from_cli" == "true" ]]; then
+    value="$(normalize_domain "$value")"
+    validate_domain "$value" || die "${flag} 域名格式不正确：${value}"
+    printf -v "$var_name" '%s' "$value"
+    return 0
+  fi
 
   while [[ -z "$value" ]]; do
     require_tty_or_die "请使用 ${flag} 指定域名。"
-    read -r -p "$prompt" value </dev/tty
-    value="${value%.}"
+    prompt_read value "$prompt"
+    value="$(normalize_domain "$value")"
     if ! validate_domain "$value"; then
       warn "域名格式不正确，请不要包含 https://、端口或路径。"
       value=""
     fi
   done
-  printf -v "$var_name" '%s' "${value,,}"
+  printf -v "$var_name" '%s' "$value"
 }
 
 # 选择 CDN 方式需要在输入域名之前完成：全程 CDN 只需要一个域名。
@@ -466,8 +721,25 @@ prompt_cdn_mode() {
       none | up | full) ;;
       *) die "未知 CDN 方式：${cdn_mode}（可选 none、up 或 full）" ;;
     esac
-  elif can_prompt_optional; then
-    cat >/dev/tty <<'MENU'
+  elif is_interactive; then
+    if [[ "$down_domain_cli" == "true" ]]; then
+      cat >/dev/tty <<'MENU'
+
+请选择 CDN（Cloudflare）方式（已指定 --down-domain，不能选择全程单域名 CDN）：
+  1. 不走 CDN，上下行两个域名都直连（默认）
+  2. 上行走 CDN、下行直连（两个域名）
+
+MENU
+      while [[ -z "$cdn_mode" ]]; do
+        prompt_read choice "请输入数字 [1-2，默认 1]: "
+        case "$choice" in
+          "" | 1) cdn_mode="none" ;;
+          2) cdn_mode="up" ;;
+          *) warn "请输入 1 或 2。" ;;
+        esac
+      done
+    else
+      cat >/dev/tty <<'MENU'
 
 请选择 CDN（Cloudflare）方式：
   1. 不走 CDN，上下行两个域名都直连（默认）
@@ -475,57 +747,69 @@ prompt_cdn_mode() {
   3. 全程走 CDN（一个域名，上下行都经过 Cloudflare）
 
 MENU
-    while [[ -z "$cdn_mode" ]]; do
-      read -r -p "请输入数字 [1-3，默认 1]: " choice </dev/tty
-      case "$choice" in
-        "" | 1) cdn_mode="none" ;;
-        2) cdn_mode="up" ;;
-        3) cdn_mode="full" ;;
-        *) warn "请输入 1、2 或 3。" ;;
-      esac
-    done
+      while [[ -z "$cdn_mode" ]]; do
+        prompt_read choice "请输入数字 [1-3，默认 1]: "
+        case "$choice" in
+          "" | 1) cdn_mode="none" ;;
+          2) cdn_mode="up" ;;
+          3) cdn_mode="full" ;;
+          *) warn "请输入 1、2 或 3。" ;;
+        esac
+      done
+    fi
   else
     cdn_mode="none"
   fi
 
   if [[ "$cdn_mode" == "none" ]]; then
-    [[ -z "$cdn_address" ]] || die "--cdn-address 需要与 --cdn up 或 --cdn full 一起使用。"
-    [[ -z "$ech" && "$ech_config_set" != "true" ]] ||
+    [[ "$domain_cli" != "true" ]] || die "--domain 仅用于 reality 方案或 xhttp 的 --cdn full，不适用于直连 xhttp（请使用 --up-domain 和 --down-domain）。"
+    [[ "$cdn_address_cli" != "true" ]] || die "--cdn-address 需要与 --cdn up 或 --cdn full 一起使用。"
+    [[ "$ech_on_cli" != "true" && "$ech_off_cli" != "true" && "$ech_config_set" != "true" ]] ||
       die "--ech/--no-ech/--ech-config 需要与 --cdn up 或 --cdn full 一起使用。"
+  elif [[ "$cdn_mode" == "up" ]]; then
+    [[ "$domain_cli" != "true" ]] || die "--cdn up 需要两个域名，请使用 --up-domain 和 --down-domain，不要使用 --domain。"
+  elif [[ "$cdn_mode" == "full" ]]; then
+    [[ "$down_domain_cli" != "true" ]] || die "--cdn full 只使用一个域名，不接受 --down-domain。"
+    [[ "$down_alpn_cli" != "true" ]] || die "--cdn full 不使用独立下行连接，不接受 --down-alpn。"
   fi
 }
 
 prompt_xhttp_domains() {
-  up_domain="${up_domain%.}"
-  down_domain="${down_domain%.}"
-  reality_domain="${reality_domain%.}"
-
   if [[ "$cdn_mode" == "full" ]]; then
-    if [[ -n "$reality_domain" && -n "$up_domain" && "${reality_domain,,}" != "${up_domain,,}" ]]; then
+    local norm_d="" norm_u=""
+    [[ "$domain_cli" != "true" ]] || norm_d="$(normalize_domain "$reality_domain")"
+    [[ "$up_domain_cli" != "true" ]] || norm_u="$(normalize_domain "$up_domain")"
+
+    if [[ -n "$norm_d" && -n "$norm_u" && "$norm_d" != "$norm_u" ]]; then
       die "全程 CDN 只使用一个域名，--domain 与 --up-domain 不能不同。"
     fi
-    up_domain="${up_domain:-$reality_domain}"
-    [[ -z "$down_domain" ]] || warn "全程 CDN 只使用一个域名，--down-domain 已忽略。"
+    if [[ "$up_domain_cli" == "true" ]]; then
+      prompt_xhttp_domain up_domain "请输入经过 Cloudflare 的域名（例如 cdn.example.com）: " --up-domain true
+    elif [[ "$domain_cli" == "true" ]]; then
+      up_domain="$reality_domain"
+      prompt_xhttp_domain up_domain "请输入经过 Cloudflare 的域名（例如 cdn.example.com）: " --domain true
+    else
+      prompt_xhttp_domain up_domain "请输入经过 Cloudflare 的域名（例如 cdn.example.com）: " --domain false
+    fi
     down_domain=""
     reality_domain=""
-    prompt_xhttp_domain up_domain "请输入经过 Cloudflare 的域名（例如 cdn.example.com）: " --domain
-    validate_domain "$up_domain" || die "域名格式不正确。"
     site_domains=("$up_domain")
     return 0
   fi
 
-  [[ -z "$reality_domain" ]] || warn "--domain 仅用于 reality 方案或 --cdn full，已忽略。"
-  reality_domain=""
-  prompt_xhttp_domain up_domain "请输入上行域名（例如 up.example.com）: " "--up-domain 和 --down-domain"
-  validate_domain "$up_domain" || die "上行域名格式不正确。"
-  while :; do
-    prompt_xhttp_domain down_domain "请输入下行域名（例如 down.example.com）: " "--up-domain 和 --down-domain"
-    validate_domain "$down_domain" || die "下行域名格式不正确。"
-    [[ "$down_domain" != "$up_domain" ]] && break
-    has_tty || die "上行域名与下行域名不能相同。"
-    warn "下行域名不能与上行域名相同。"
-    down_domain=""
-  done
+  prompt_xhttp_domain up_domain "请输入上行域名（例如 up.example.com）: " --up-domain "$up_domain_cli"
+
+  if [[ "$down_domain_cli" == "true" ]]; then
+    prompt_xhttp_domain down_domain "请输入下行域名（例如 down.example.com）: " --down-domain true
+    [[ "$down_domain" != "$up_domain" ]] || die "上行域名与下行域名不能相同：${up_domain}"
+  else
+    while :; do
+      prompt_xhttp_domain down_domain "请输入下行域名（例如 down.example.com）: " --down-domain false
+      [[ "$down_domain" != "$up_domain" ]] && break
+      warn "下行域名不能与上行域名相同。"
+      down_domain=""
+    done
+  fi
   site_domains=("$up_domain" "$down_domain")
 }
 
@@ -544,19 +828,35 @@ prompt_cdn_options() {
   [[ "$cdn_mode" != "none" ]] || return 0
   cdn_dom="$(cdn_domain)"
 
-  if [[ -z "$cdn_address" ]] && can_prompt_optional; then
-    read -r -p "CDN 链接使用的优选 IP 或域名（直接回车则使用 ${cdn_dom}）: " cdn_address </dev/tty
-  fi
-  cdn_address="${cdn_address%.}"
-  if [[ -n "$cdn_address" ]]; then
-    validate_address "$cdn_address" || die "优选地址格式不正确：${cdn_address}"
-    if [[ "$cdn_mode" == "down" && "$cdn_address" == *:* ]]; then
-      die "hybrid 方案的下行固定经 IPv4 连接 Cloudflare，--cdn-address 不能是 IPv6 地址。"
+  if [[ "$cdn_address_cli" == "true" ]]; then
+    cdn_address="${cdn_address%.}"
+    if [[ -n "$cdn_address" ]]; then
+      validate_address "$cdn_address" || die "优选地址格式不正确：${cdn_address}"
+      if [[ "$cdn_mode" == "down" && "$cdn_address" == *:* ]]; then
+        die "hybrid 方案的下行固定经 IPv4 连接 Cloudflare，--cdn-address 不能是 IPv6 地址。"
+      fi
     fi
+  elif is_interactive; then
+    while :; do
+      prompt_read cdn_address "CDN 链接使用的优选 IP 或域名（直接回车则使用 ${cdn_dom}）: "
+      cdn_address="${cdn_address%.}"
+      [[ -z "$cdn_address" ]] && break
+      if ! validate_address "$cdn_address"; then
+        warn "优选地址格式不正确，请不要包含协议、端口或路径。"
+        cdn_address=""
+        continue
+      fi
+      if [[ "$cdn_mode" == "down" && "$cdn_address" == *:* ]]; then
+        warn "hybrid 方案的下行固定经 IPv4 连接 Cloudflare，不能填写 IPv6 地址。"
+        cdn_address=""
+        continue
+      fi
+      break
+    done
   fi
 
   if [[ -z "$ech" ]]; then
-    if can_prompt_optional; then
+    if is_interactive; then
       cat >/dev/tty <<'MENU'
 
 CDN 链接是否启用 ECH？启用后握手中只能看到 cloudflare-ech.com，看不到你的域名，
@@ -566,7 +866,7 @@ CDN 链接是否启用 ECH？启用后握手中只能看到 cloudflare-ech.com�
 
 MENU
       while [[ -z "$ech" ]]; do
-        read -r -p "请输入数字 [1-2，默认 1]: " choice </dev/tty
+        prompt_read choice "请输入数字 [1-2，默认 1]: "
         case "$choice" in
           "" | 1) ech="true" ;;
           2) ech="false" ;;
@@ -578,26 +878,8 @@ MENU
     fi
   fi
   if [[ "$ech" == "true" ]]; then
-    validate_ech_config || die "ECH 配置格式不正确：${ech_config}"
+    validate_ech_config "$ech_config" || die "ECH 配置格式不正确：${ech_config}"
   fi
-  if [[ "$fingerprint" == "unsafe" ]]; then
-    warn "经过 CDN 时不建议使用 --fingerprint unsafe（原生 Go TLS/UA 更容易被识别）。"
-  fi
-
-  case "$cdn_mode" in
-    up) info "上行走 CDN、下行直连；CDN 链接地址：${cdn_address:-$cdn_dom}" ;;
-    full) info "全程走 CDN；CDN 链接地址：${cdn_address:-$cdn_dom}" ;;
-    down) info "上行 IPv6 直连、下行 IPv4 经 CDN；下行连接地址：${cdn_address:-$cdn_dom}" ;;
-  esac
-  [[ "$ech" != "true" ]] || info "CDN 链接启用 ECH：${ech_config}"
-}
-
-# hybrid 的上行固定走 IPv6，没有公网 IPv6 就无法使用。
-require_public_ipv6() {
-  public_ipv6="$(curl -6fsS --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
-  [[ "$public_ipv6" == *:* ]] ||
-    die "未检测到本机公网 IPv6；hybrid 方案的上行需要 IPv6。请确认服务器已分配公网 IPv6，且 IPv6 出站可用。"
-  info "本机公网 IPv6：${public_ipv6}"
 }
 
 # 入站同时服务直连和 CDN 链接，启用后所有链接都必须带 encryption 和 flow。
@@ -609,7 +891,7 @@ prompt_vless_enc() {
     "")
       if [[ "$cdn_mode" == "none" ]]; then
         vless_enc="off"
-      elif can_prompt_optional; then
+      elif is_interactive; then
         cat >/dev/tty <<'MENU'
 
 是否启用 VLESS Encryption + Vision？启用后 Cloudflare 看不到 UUID 和访问目标，
@@ -619,7 +901,7 @@ Vision 还能减轻 TLS in TLS 特征；但所有链接都需要较新的 Xray �
 
 MENU
         while [[ -z "$vless_enc" ]]; do
-          read -r -p "请输入数字 [1-2，默认 1]: " choice </dev/tty
+          prompt_read choice "请输入数字 [1-2，默认 1]: "
           case "$choice" in
             "" | 1) vless_enc="on" ;;
             2) vless_enc="off" ;;
@@ -632,13 +914,6 @@ MENU
       ;;
     *) die "--vless-enc 只接受 on 或 off：${vless_enc}" ;;
   esac
-
-  if [[ "$vless_enc" == "on" ]]; then
-    vless_flow="$VISION_FLOW"
-    info "启用 VLESS Encryption + Vision。"
-  else
-    vless_flow=""
-  fi
 }
 
 # 全部 XHTTP 方案默认启用混淆，替换默认的 x_padding=XXXX… 并把 Session ID / Seq 移入随机请求头。
@@ -648,25 +923,11 @@ configure_xpadding_obfs() {
     on | off) ;;
     *) die "--xpadding-obfs 只接受 on 或 off：${xpadding_obfs}" ;;
   esac
-
-  if [[ "$xpadding_obfs" == "on" ]]; then
-    info "启用 XHTTP 混淆（tokenish Padding + Session ID / Seq 移入随机请求头）。"
-  else
-    info "已关闭 XHTTP 混淆（使用默认 x_padding 和路径参数）。"
-  fi
-}
-
-validate_alpn_value() {
-  local flag="$1" val="$2"
-
-  case "$val" in
-    "" | h2 | h3) ;;
-    *) die "${flag} 只接受 h2 或 h3：${val}" ;;
-  esac
 }
 
 uses_h3() {
-  [[ "$up_alpn" == "h3" || ("$cdn_mode" != "full" && "$down_alpn" == "h3") ]]
+  [[ "$mode" != "reality" ]] &&
+    [[ "$up_alpn" == "h3" || ("$cdn_mode" != "full" && "$down_alpn" == "h3") ]]
 }
 
 cdn_uses_h3() {
@@ -687,22 +948,244 @@ configure_alpn() {
   base="${alpn:-h2}"
   up_alpn="${up_alpn:-$base}"
   if [[ "$cdn_mode" == "full" ]]; then
-    [[ -z "$down_alpn" ]] || warn "全程 CDN 不使用独立下行连接，--down-alpn 已忽略。"
     down_alpn="$up_alpn"
   else
     down_alpn="${down_alpn:-$base}"
   fi
+}
 
+alpn_display() {
   if [[ "$cdn_mode" == "full" ]]; then
-    info "ALPN：${up_alpn}"
+    printf '%s' "$up_alpn"
   elif [[ "$up_alpn" == "$down_alpn" ]]; then
-    info "ALPN：${up_alpn}（上行与下行）"
+    printf '%s（上行与下行）' "$up_alpn"
   else
-    info "ALPN：上行 ${up_alpn}，下行 ${down_alpn}"
+    printf '上行 %s，下行 %s' "$up_alpn" "$down_alpn"
+  fi
+}
+
+# 同步派生的运行时变量并打印生效摘要日志。
+finalize_options() {
+  validate_fingerprint
+
+  if [[ "$mode" == "reality" ]]; then
+    if [[ -n "$server_address" ]]; then
+      validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
+    fi
+    return 0
+  fi
+
+  if [[ "$vless_enc" == "on" ]]; then
+    vless_flow="$VISION_FLOW"
+  else
+    vless_flow=""
+  fi
+
+  if [[ "$ech" == "true" ]]; then
+    validate_ech_config "$ech_config" || die "ECH 配置格式不正确：${ech_config}"
+  fi
+
+  if [[ "$cdn_mode" != "none" && "$fingerprint" == "unsafe" ]]; then
+    warn "经过 CDN 时不建议使用 --fingerprint unsafe（原生 Go TLS/UA 更容易被识别）。"
   fi
 
   if uses_h3; then
     warn "已启用 ALPN h3（HTTP/3 over QUIC）：请确认云安全组放行 UDP ${PORT}；uTLS 指纹（--fingerprint）对 h3 连接不生效，且部分网络可能对 UDP/QUIC 限速或阻断。"
+  fi
+}
+
+# 仅在交互安装模式下展示折叠的“高级选项”入口，默认回车跳过，保证主流程简洁同时全参数可配。
+prompt_advanced_options() {
+  local answer="" choice="" val="" rc=0
+  local addr_hint="" ech_hint=""
+
+  is_interactive || return 0
+  [[ "$check_only" != "true" ]] || return 0
+
+  if [[ "$mode" == "reality" ]]; then
+    addr_hint="${server_address:-${detected_ipv4:-${detected_ipv6:-自动探测}}}"
+    printf '\n当前高级选项：服务器地址=%s，TLS 指纹=%s\n' "$addr_hint" "$fingerprint" >/dev/tty
+  elif [[ "$mode" == "xhttp" ]]; then
+    if [[ "$ech" == "true" ]]; then
+      if [[ "$ech_config" == "$DEFAULT_ECH_CONFIG" ]]; then
+        ech_hint="，ECH 配置=默认"
+      else
+        ech_hint="，ECH 配置=自定义"
+      fi
+    fi
+    printf '\n当前高级选项：XHTTP 混淆=%s（需 2026-07+ 内核），VLESS Encryption=%s，ALPN=%s，TLS 指纹=%s%s\n' \
+      "$xpadding_obfs" "$vless_enc" "$(alpn_display)" "$fingerprint" "$ech_hint" >/dev/tty
+  else
+    if [[ "$ech_config" == "$DEFAULT_ECH_CONFIG" ]]; then
+      ech_hint="默认"
+    else
+      ech_hint="自定义"
+    fi
+    printf '\n当前高级选项：ALPN=%s，TLS 指纹=%s，ECH 配置=%s\n' \
+      "$(alpn_display)" "$fingerprint" "$ech_hint" >/dev/tty
+  fi
+
+  prompt_read answer "是否修改高级选项？[y/N] "
+  [[ "$answer" =~ ^[Yy]$ ]] || return 0
+
+  if [[ "$mode" == "reality" ]]; then
+    while :; do
+      prompt_read val "服务器公网地址（IP 或域名，当前：${addr_hint}，回车保持，输入 auto 恢复自动探测）: "
+      if [[ -z "$val" ]]; then
+        break
+      elif [[ "${val,,}" == "auto" ]]; then
+        server_address=""
+        break
+      elif validate_address "$val"; then
+        server_address="$val"
+        break
+      else
+        warn "服务器地址格式不正确，请不要包含协议、端口或路径。"
+      fi
+    done
+
+    while :; do
+      printf '可选 TLS 指纹：%s\n' "$REALITY_FINGERPRINTS" >/dev/tty
+      prompt_read val "客户端 TLS 指纹（当前：${fingerprint}，回车保持）: "
+      [[ -z "$val" ]] && break
+      val="${val,,}"
+      rc=0
+      validate_fingerprint_value "$val" || rc=$?
+      if ((rc == 0)); then
+        fingerprint="$val"
+        break
+      elif ((rc == 2)); then
+        warn "REALITY 依赖 uTLS，不能使用 unsafe 指纹。"
+      else
+        warn "不支持的指纹：${val}"
+      fi
+    done
+    return 0
+  fi
+
+  # xhttp 专属高级选项：XHTTP 混淆与直连 VLESS Encryption
+  if [[ "$mode" == "xhttp" ]]; then
+    while :; do
+      prompt_read choice "是否启用 XHTTP 混淆（on 需 2026-07+ Xray 内核，旧客户端或 mihomo 选 off）[on/off，当前：${xpadding_obfs}，回车保持]: "
+      case "${choice,,}" in
+        "") break ;;
+        on | off)
+          xpadding_obfs="${choice,,}"
+          break
+          ;;
+        *) warn "请输入 on 或 off。" ;;
+      esac
+    done
+
+    while :; do
+      prompt_read choice "是否启用 VLESS Encryption + Vision（需较新 Xray 内核）[on/off，当前：${vless_enc}，回车保持]: "
+      case "${choice,,}" in
+        "") break ;;
+        on | off)
+          vless_enc="${choice,,}"
+          break
+          ;;
+        *) warn "请输入 on 或 off。" ;;
+      esac
+    done
+  fi
+
+  # xhttp 与 hybrid 共有的高级选项：ALPN、TLS 指纹、ECH 配置
+  if [[ "$cdn_mode" == "full" ]]; then
+    while :; do
+      prompt_read choice "客户端连接 ALPN（h2=HTTP/2 TCP，h3=HTTP/3 UDP 443）[h2/h3，当前：${up_alpn}，回车保持]: "
+      case "${choice,,}" in
+        "") break ;;
+        h2 | h3)
+          up_alpn="${choice,,}"
+          down_alpn="$up_alpn"
+          break
+          ;;
+        *) warn "请输入 h2 或 h3。" ;;
+      esac
+    done
+  else
+    cat >/dev/tty <<MENU
+
+设置客户端连接 ALPN（当前：$(alpn_display)）：
+  1. 上下行都用 h2（HTTP/2 over TCP）
+  2. 上下行都用 h3（HTTP/3 over QUIC / UDP 443）
+  3. 分别设置上行与下行 ALPN
+  回车：保持当前设置
+
+MENU
+    while :; do
+      prompt_read choice "请输入数字 [1-3，回车保持]: "
+      case "$choice" in
+        "") break ;;
+        1)
+          up_alpn="h2"
+          down_alpn="h2"
+          break
+          ;;
+        2)
+          up_alpn="h3"
+          down_alpn="h3"
+          break
+          ;;
+        3)
+          while :; do
+            prompt_read val "上行 ALPN [h2/h3，当前：${up_alpn}，回车保持]: "
+            case "${val,,}" in
+              "") break ;;
+              h2 | h3)
+                up_alpn="${val,,}"
+                break
+                ;;
+              *) warn "请输入 h2 或 h3。" ;;
+            esac
+          done
+          while :; do
+            prompt_read val "下行 ALPN [h2/h3，当前：${down_alpn}，回车保持]: "
+            case "${val,,}" in
+              "") break ;;
+              h2 | h3)
+                down_alpn="${val,,}"
+                break
+                ;;
+              *) warn "请输入 h2 或 h3。" ;;
+            esac
+          done
+          break
+          ;;
+        *) warn "请输入 1、2、3 或直接回车。" ;;
+      esac
+    done
+  fi
+
+  while :; do
+    printf '可选 TLS 指纹：%s（经过 CDN 时不建议用 unsafe）\n' "$FINGERPRINTS" >/dev/tty
+    prompt_read val "客户端 TLS 指纹（当前：${fingerprint}，回车保持）: "
+    [[ -z "$val" ]] && break
+    val="${val,,}"
+    if validate_fingerprint_value "$val"; then
+      fingerprint="$val"
+      break
+    else
+      warn "不支持的指纹：${val}"
+    fi
+  done
+
+  if [[ "$ech" == "true" ]]; then
+    while :; do
+      prompt_read val "ECH 配置来源（当前：${ech_config}，回车保持，输入 default 恢复默认）: "
+      if [[ -z "$val" ]]; then
+        break
+      elif [[ "${val,,}" == "default" ]]; then
+        ech_config="$DEFAULT_ECH_CONFIG"
+        break
+      elif validate_ech_config "$val"; then
+        ech_config="$val"
+        break
+      else
+        warn "ECH 配置格式不正确。"
+      fi
+    done
   fi
 }
 
@@ -712,12 +1195,13 @@ apt_update() {
   if [[ "$apt_updated" == "true" && "$force_update" != "true" ]]; then
     return 0
   fi
-  DEBIAN_FRONTEND=noninteractive apt-get update </dev/null
+  run_cmd env DEBIAN_FRONTEND=noninteractive apt-get update </dev/null
   apt_updated="true"
 }
 
 apt_install() {
-  DEBIAN_FRONTEND=noninteractive \
+  run_cmd env \
+    DEBIAN_FRONTEND=noninteractive \
     NEEDRESTART_MODE=l \
     UCF_FORCE_CONFFOLD=1 \
     apt-get install -y \
@@ -735,37 +1219,54 @@ install_dependencies() {
 
   info "安装基础依赖……"
   if command -v apk >/dev/null 2>&1; then
-    apk add --no-cache bash curl openssl ca-certificates unzip </dev/null
+    run_cmd apk add --no-cache bash curl openssl ca-certificates unzip </dev/null
   elif command -v apt-get >/dev/null 2>&1; then
     apt_update
     apt_install curl openssl ca-certificates unzip
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y curl openssl ca-certificates unzip </dev/null
+    run_cmd dnf install -y curl openssl ca-certificates unzip </dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y curl openssl ca-certificates unzip </dev/null
+    run_cmd yum install -y curl openssl ca-certificates unzip </dev/null
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install curl openssl ca-certificates unzip </dev/null
+    run_cmd zypper --non-interactive install curl openssl ca-certificates unzip </dev/null
   else
     die "未找到受支持的包管理器，请先安装 bash、curl、openssl、unzip 和 ca-certificates。"
   fi
 }
 
-detect_public_address() {
+# 统一探测并缓存本机公网 IPv4 / IPv6，避免在多个步骤中重复请求外网。
+probe_public_ips() {
+  [[ "$public_ips_probed" != "true" ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+
+  detected_ipv4="$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+  detected_ipv6="$(curl -6fsS --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
+  validate_address "$detected_ipv4" || detected_ipv4=""
+  if [[ "$detected_ipv6" != *:* ]] || ! validate_address "$detected_ipv6"; then
+    detected_ipv6=""
+  fi
+  public_ips_probed="true"
+}
+
+resolve_server_address() {
   local detected=""
 
-  detected="$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
-  if [[ -z "$detected" ]]; then
-    detected="$(curl -6fsS --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
+  if [[ -n "$server_address" ]]; then
+    validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
+    return 0
   fi
-  if validate_address "$detected"; then
+
+  probe_public_ips
+  detected="${detected_ipv4:-$detected_ipv6}"
+  if [[ -n "$detected" ]]; then
     server_address="$detected"
     info "探测到服务器公网地址：${server_address}"
     return 0
   fi
 
-  if has_tty; then
+  if is_interactive; then
     while [[ -z "$server_address" ]]; do
-      read -r -p "无法自动探测公网地址，请输入服务器公网 IP 或域名: " server_address </dev/tty
+      prompt_read server_address "无法自动探测公网地址，请输入服务器公网 IP 或域名: "
       if ! validate_address "$server_address"; then
         warn "服务器地址格式不正确。"
         server_address=""
@@ -784,8 +1285,9 @@ check_domain_dns() {
     warn "未找到 getent，跳过域名解析检查；请确认域名都已解析到本机。"
     return 0
   fi
-  ip4="$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
-  ip6="$(curl -6fsS --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
+  probe_public_ips
+  ip4="$detected_ipv4"
+  ip6="$detected_ipv6"
   cdn_dom="$(cdn_domain)"
 
   for domain in "${site_domains[@]}"; do
@@ -830,44 +1332,43 @@ check_domain_dns() {
   done
 }
 
-confirm_overwrite() {
-  local existing_configs=()
+# 同时检测已有 Xray 配置、Caddy 配置与非空站点目录，避免遗漏第二个覆写风险。
+detect_existing_configs() {
+  local existing_configs=() domain dir
 
+  existing_xray="false"
   if [[ -d "$CONFIG_DIR" ]]; then
     shopt -s nullglob
     existing_configs=("${CONFIG_DIR}"/*.json)
     shopt -u nullglob
-  fi
-  ((${#existing_configs[@]} > 0)) || return 0
-  [[ "$force" == "true" ]] && return 0
-
-  if ! has_tty; then
-    die "已存在 Xray 配置；如需覆盖，请添加 --force。"
+    if ((${#existing_configs[@]} > 0)); then
+      existing_xray="true"
+    fi
   fi
 
-  local answer=""
-  warn "检测到已有 Xray 配置。继续会直接覆盖且不保留备份，并生成新凭据；旧导入链接将失效。"
-  read -r -p "确认直接覆盖吗？[y/N] " answer </dev/tty
-  [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
+  existing_caddy="none"
+  if [[ -s "$CADDY_FILE" ]]; then
+    if grep -qF "$CADDY_MARK" "$CADDY_FILE"; then
+      existing_caddy="managed"
+    else
+      existing_caddy="unmanaged"
+    fi
+  fi
+
+  non_empty_site_dirs=()
+  if [[ "$mode" != "reality" ]]; then
+    for domain in "${site_domains[@]}"; do
+      dir="${SITE_ROOT}/${domain}"
+      if [[ -d "$dir" ]] && [[ -n "$(ls -A "$dir" 2>/dev/null || true)" ]]; then
+        non_empty_site_dirs+=("$dir")
+      fi
+    done
+  fi
 }
 
-confirm_caddy_overwrite() {
-  [[ -s "$CADDY_FILE" ]] || return 0
-  grep -qF "$CADDY_MARK" "$CADDY_FILE" && return 0
-  [[ "$force" == "true" ]] && return 0
-
-  if ! has_tty; then
-    die "已存在 ${CADDY_FILE}；如需覆盖，请添加 --force。"
-  fi
-
-  local answer=""
-  warn "检测到已有 Caddy 配置 ${CADDY_FILE}。继续会直接覆盖且不保留备份，其中原有站点将失效。"
-  read -r -p "确认直接覆盖吗？[y/N] " answer </dev/tty
-  [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
-}
-
-# 用法：check_port <tcp|udp> <端口> <允许占用的进程名>...
-check_port() {
+# 用法：check_port_preflight <tcp|udp> <端口> <允许占用的进程名>...
+# 仅收集阻断项，不直接退出，便于一次性报告所有问题。
+check_port_preflight() {
   local proto="$1" port="$2"
   shift 2
   local ss_flag="-ltnp" proto_label="TCP"
@@ -890,33 +1391,302 @@ check_port() {
         break
       fi
     done
-    [[ "$allowed" == "true" ]] ||
-      die "${proto_label} ${port} 已被其他程序占用，请先释放该端口：${line}"
+    if [[ "$allowed" != "true" ]]; then
+      preflight_blockers+=("${proto_label} ${port} 已被其他程序占用，请先释放该端口：${line}")
+      return 0
+    fi
   done <<<"$listeners"
-  info "${proto_label} ${port} 当前由本脚本管理的服务占用，将更新配置。"
+  info "${proto_label} ${port} 当前由可接管的服务占用。"
 }
 
-check_ports() {
+check_ports_preflight() {
   local listeners=""
 
+  if ! command -v ss >/dev/null 2>&1; then
+    warn "未找到 ss 命令，跳过端口占用预检。"
+    return 0
+  fi
+
   if [[ "$mode" == "reality" ]]; then
-    if command -v ss >/dev/null 2>&1; then
-      listeners="$(ss -H -ltnp "sport = :${PORT}" 2>/dev/null || true)"
-      if [[ "$listeners" == *'"caddy"'* ]]; then
-        if [[ "$init_system" == "systemd" ]]; then
-          die "TCP ${PORT} 被 Caddy 占用（可能来自之前安装的 XHTTP 方案）。如不再需要，请先执行：systemctl disable --now caddy"
-        else
-          die "TCP ${PORT} 被 Caddy 占用（可能来自之前安装的 XHTTP 方案）。如不再需要，请先执行：rc-service caddy stop && rc-update del caddy default"
-        fi
+    listeners="$(ss -H -ltnp "sport = :${PORT}" 2>/dev/null || true)"
+    if [[ "$listeners" == *'"caddy"'* ]]; then
+      if [[ "$init_system" == "systemd" ]]; then
+        preflight_blockers+=("TCP ${PORT} 被 Caddy 占用（可能来自之前安装的 XHTTP / hybrid 方案）。如不再需要，请先执行：systemctl disable --now caddy")
+      else
+        preflight_blockers+=("TCP ${PORT} 被 Caddy 占用（可能来自之前安装的 XHTTP / hybrid 方案）。如不再需要，请先执行：rc-service caddy stop && rc-update del caddy default")
+      fi
+      return 0
+    fi
+    check_port_preflight tcp "$PORT" xray
+  else
+    check_port_preflight tcp "$PORT" xray caddy
+    ! uses_h3 || check_port_preflight udp "$PORT" caddy
+    check_port_preflight tcp 80 caddy
+    check_port_preflight tcp "$XHTTP_LOCAL_PORT" xray
+  fi
+}
+
+check_reality_target_preflight() {
+  local http_ver=""
+
+  [[ "$mode" == "reality" ]] || return 0
+  if ! command -v curl >/dev/null 2>&1; then
+    reality_target_check="skipped"
+    return 0
+  fi
+
+  http_ver="$(curl -sI --connect-timeout 5 --max-time 8 --tlsv1.3 --http2 \
+    "https://${reality_domain}" -o /dev/null -w '%{http_version}' 2>/dev/null || true)"
+  if [[ "$http_ver" == "2" ]]; then
+    reality_target_check="ok"
+    info "目标域名 ${reality_domain} 支持 TLS 1.3 和 HTTP/2。"
+  else
+    reality_target_check="warn"
+    warn "未能确认目标域名 ${reality_domain} 支持 TLS 1.3 和 HTTP/2（curl 返回 http_version=${http_ver:-失败}）；建议确认域名可用或更换目标站点。"
+  fi
+}
+
+# 只读预检：不安装软件包、不修改文件、不重启服务。
+run_preflight_checks() {
+  preflight_blockers=()
+
+  detect_existing_configs
+  check_ports_preflight
+
+  if command -v curl >/dev/null 2>&1; then
+    probe_public_ips
+    if [[ "$mode" == "hybrid" ]]; then
+      if [[ -n "$detected_ipv6" ]]; then
+        public_ipv6="$detected_ipv6"
+        info "本机公网 IPv6：${public_ipv6}"
+      else
+        preflight_blockers+=("未检测到本机公网 IPv6；hybrid 方案的上行需要 IPv6。请确认服务器已分配公网 IPv6，且 IPv6 出站可用。")
       fi
     fi
-    check_port tcp "$PORT" xray
+    if [[ "$mode" == "reality" ]]; then
+      check_reality_target_preflight
+    else
+      check_domain_dns
+    fi
   else
-    check_port tcp "$PORT" xray caddy
-    ! uses_h3 || check_port udp "$PORT" caddy
-    check_port tcp 80 caddy
-    check_port tcp "$XHTTP_LOCAL_PORT" xray
+    if [[ "$check_only" == "true" ]]; then
+      if [[ "$mode" == "hybrid" ]]; then
+        preflight_blockers+=("未找到 curl，无法检测本机公网 IPv6；请先安装 curl 后重试。")
+      else
+        warn "未找到 curl，跳过公网 IP、DNS 对比与目标站点预检。"
+      fi
+    else
+      warn "未找到 curl，部分网络检查将在安装基础依赖后执行。"
+    fi
   fi
+}
+
+need_xray_overwrite() {
+  [[ "$existing_xray" == "true" ]]
+}
+
+need_caddy_overwrite() {
+  [[ "$mode" != "reality" && "$existing_caddy" == "unmanaged" ]]
+}
+
+print_plan_summary() {
+  local out_fd="/dev/stdout"
+  [[ "$json_output" != "true" ]] || return 0
+  if is_interactive && [[ "$check_only" != "true" ]]; then
+    out_fd="/dev/tty"
+  fi
+
+  {
+    printf '\n========== 配置与预检总览 ==========\n'
+    printf '安装方案：%s\n' "$mode"
+    printf '服务管理器：%s\n' "$init_system"
+    if [[ "$mode" == "reality" ]]; then
+      printf 'REALITY 伪装域名：%s\n' "$reality_domain"
+      printf '服务器地址：%s\n' "${server_address:-${detected_ipv4:-${detected_ipv6:-安装时自动探测}}}"
+      printf '客户端指纹：%s\n' "$fingerprint"
+    else
+      if [[ "$cdn_mode" == "full" ]]; then
+        printf '域名：%s（全程 Cloudflare CDN）\n' "$up_domain"
+      elif [[ "$cdn_mode" == "down" ]]; then
+        printf '上行域名：%s（IPv6 直连）\n' "$up_domain"
+        printf '下行域名：%s（IPv4 经 Cloudflare）\n' "$down_domain"
+      elif [[ "$cdn_mode" == "up" ]]; then
+        printf '上行域名：%s（经 Cloudflare CDN）\n' "$up_domain"
+        printf '下行域名：%s（直连）\n' "$down_domain"
+      else
+        printf '上行域名：%s（直连）\n' "$up_domain"
+        printf '下行域名：%s（直连）\n' "$down_domain"
+      fi
+      if [[ "$cdn_mode" != "none" ]]; then
+        printf 'CDN 连接地址：%s\n' "${cdn_address:-$(cdn_domain)}"
+        if [[ "$ech" == "true" ]]; then
+          printf 'ECH：启用（%s）\n' "$ech_config"
+        else
+          printf 'ECH：关闭\n'
+        fi
+      fi
+      printf 'VLESS Encryption + Vision：%s\n' "$vless_enc"
+      printf 'XHTTP 混淆：%s\n' "$xpadding_obfs"
+      printf 'ALPN：%s\n' "$(alpn_display)"
+      printf '客户端指纹：%s\n' "$fingerprint"
+    fi
+
+    if need_xray_overwrite; then
+      printf '已有 Xray 配置：存在（继续将直接覆盖，不保留备份，旧链接将失效）\n'
+    else
+      printf '已有 Xray 配置：无\n'
+    fi
+    if [[ "$mode" != "reality" ]]; then
+      case "$existing_caddy" in
+        none) printf '已有 Caddy 配置：无\n' ;;
+        managed) printf '已有 Caddy 配置：由本脚本生成（将更新）\n' ;;
+        unmanaged) printf '已有 Caddy 配置：存在非本脚本生成的 %s（继续将直接覆盖，不保留备份，原有站点将失效）\n' "$CADDY_FILE" ;;
+      esac
+      if ((${#non_empty_site_dirs[@]} > 0)); then
+        printf '已有非空伪装站目录：%s（脚本不会改动其中内容）\n' "${non_empty_site_dirs[*]}"
+      fi
+    fi
+    printf '====================================\n\n'
+  } >"$out_fd"
+}
+
+print_check_json() {
+  local ok="true"
+  local need_x="false" need_c="false"
+
+  ((${#preflight_blockers[@]} == 0)) || ok="false"
+  need_xray_overwrite && need_x="true"
+  need_caddy_overwrite && need_c="true"
+
+  json_emitted="true"
+  printf '{'
+  printf '"action":"check",'
+  printf '"ok":%s,' "$(json_bool "$ok")"
+  printf '"mode":%s,' "$(json_string "$mode")"
+  printf '"init_system":%s,' "$(json_string "$init_system")"
+  printf '"config":{'
+  if [[ "$mode" == "reality" ]]; then
+    printf '"domain":%s,' "$(json_string "$reality_domain")"
+    printf '"address":%s,' "$(json_nullable_string "${server_address:-${detected_ipv4:-$detected_ipv6}}")"
+    printf '"port":%s,' "$PORT"
+    printf '"fingerprint":%s' "$(json_string "$fingerprint")"
+  else
+    printf '"cdn_mode":%s,' "$(json_string "$cdn_mode")"
+    printf '"up_domain":%s,' "$(json_string "$up_domain")"
+    printf '"down_domain":%s,' "$(json_nullable_string "$down_domain")"
+    printf '"cdn_address":%s,' "$(json_nullable_string "$cdn_address")"
+    printf '"port":%s,' "$PORT"
+    printf '"fingerprint":%s,' "$(json_string "$fingerprint")"
+    printf '"up_alpn":%s,' "$(json_string "$up_alpn")"
+    printf '"down_alpn":%s,' "$(json_string "$down_alpn")"
+    printf '"ech":%s,' "$(json_bool "$([[ "$ech" == "true" ]] && echo true || echo false)")"
+    printf '"ech_config":%s,' "$(json_nullable_string "$([[ "$ech" == "true" ]] && printf '%s' "$ech_config" || true)")"
+    printf '"vless_enc":%s,' "$(json_bool "$([[ "$vless_enc" == "on" ]] && echo true || echo false)")"
+    printf '"xpadding_obfs":%s' "$(json_bool "$([[ "$xpadding_obfs" == "on" ]] && echo true || echo false)")"
+  fi
+  printf '},'
+  printf '"detected":{'
+  printf '"public_ipv4":%s,' "$(json_nullable_string "$detected_ipv4")"
+  printf '"public_ipv6":%s,' "$(json_nullable_string "$detected_ipv6")"
+  printf '"reality_target":%s' "$(json_string "$reality_target_check")"
+  printf '},'
+  printf '"existing":{'
+  printf '"xray_config":%s,' "$(json_bool "$existing_xray")"
+  printf '"caddy_config":%s,' "$(json_string "$existing_caddy")"
+  printf '"non_empty_site_dirs":%s' "$(json_string_array "${non_empty_site_dirs[@]}")"
+  printf '},'
+  printf '"overwrite_required":{'
+  printf '"xray":%s,' "$(json_bool "$need_x")"
+  printf '"caddy":%s' "$(json_bool "$need_c")"
+  printf '},'
+  printf '"blockers":%s,' "$(json_string_array "${preflight_blockers[@]}")"
+  printf '"warnings":%s' "$(json_string_array "${collected_warnings[@]}")"
+  printf '}\n'
+}
+
+handle_check_mode() {
+  local b
+
+  if [[ "$json_output" == "true" ]]; then
+    print_check_json
+  else
+    print_plan_summary
+    if ((${#preflight_blockers[@]} > 0)); then
+      for b in "${preflight_blockers[@]}"; do
+        printf '\033[1;31m[阻断]\033[0m %s\n' "$b" >&2
+      done
+      exit 1
+    fi
+    if need_xray_overwrite && need_caddy_overwrite; then
+      warn "实际安装将覆盖已有 Xray 配置与非本脚本生成的 ${CADDY_FILE}（非交互安装需加 --force，或分别使用 --force-xray / --force-caddy）。"
+    elif need_xray_overwrite; then
+      warn "实际安装将覆盖已有 Xray 配置（非交互安装需加 --force 或 --force-xray）。"
+    elif need_caddy_overwrite; then
+      warn "实际安装将覆盖非本脚本生成的 ${CADDY_FILE}（非交互安装需加 --force 或 --force-caddy）。"
+    fi
+    info "预检完成：未发现阻断项，未对系统做任何修改。"
+  fi
+
+  if ((${#preflight_blockers[@]} > 0)); then
+    exit 1
+  fi
+  exit 0
+}
+
+confirm_and_authorize_execution() {
+  local b missing_xray="false" missing_caddy="false" answer=""
+
+  if ((${#preflight_blockers[@]} > 0)); then
+    if [[ "$json_output" == "true" ]]; then
+      die "${preflight_blockers[*]}"
+    fi
+    for b in "${preflight_blockers[@]}"; do
+      printf '\033[1;31m[错误]\033[0m %s\n' "$b" >&2
+    done
+    exit 1
+  fi
+
+  if need_xray_overwrite && ! can_overwrite_xray; then
+    missing_xray="true"
+  fi
+  if need_caddy_overwrite && ! can_overwrite_caddy; then
+    missing_caddy="true"
+  fi
+
+  if ! is_interactive; then
+    if [[ "$missing_xray" == "true" && "$missing_caddy" == "true" ]]; then
+      die "已存在 Xray 配置，且存在非本脚本生成的 ${CADDY_FILE}；如需全部覆盖，请添加 --force（或分别使用 --force-xray / --force-caddy）。"
+    elif [[ "$missing_xray" == "true" ]]; then
+      die "已存在 Xray 配置；如需覆盖，请添加 --force 或 --force-xray。"
+    elif [[ "$missing_caddy" == "true" ]]; then
+      die "已存在非本脚本生成的 ${CADDY_FILE}；如需覆盖，请添加 --force 或 --force-caddy。"
+    fi
+    return 0
+  fi
+
+  print_plan_summary
+
+  if [[ "$missing_xray" == "true" || "$missing_caddy" == "true" ]]; then
+    if [[ "$missing_xray" == "true" ]]; then
+      warn "即将直接覆盖已有 Xray 配置（不保留备份），旧导入链接将失效。"
+    fi
+    if [[ "$missing_caddy" == "true" ]]; then
+      warn "即将直接覆盖非本脚本生成的 ${CADDY_FILE}（不保留备份），其中原有站点将失效。"
+    fi
+    prompt_read answer "确认覆盖上述已有配置并开始安装？[y/N] "
+    [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
+  else
+    prompt_read answer "确认按以上配置开始安装？[Y/n] "
+    [[ -z "$answer" || "$answer" =~ ^[Yy]$ ]] || die "已取消。"
+  fi
+}
+
+# hybrid 的上行固定走 IPv6，没有公网 IPv6 就无法使用。
+require_public_ipv6() {
+  probe_public_ips
+  public_ipv6="$detected_ipv6"
+  [[ "$public_ipv6" == *:* ]] ||
+    die "未检测到本机公网 IPv6；hybrid 方案的上行需要 IPv6。请确认服务器已分配公网 IPv6，且 IPv6 出站可用。"
 }
 
 install_xray() {
@@ -928,9 +1698,9 @@ install_xray() {
   info "下载并运行适用于 ${init_system} 的 XTLS 官方 Xray 安装脚本……"
   curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$installer_tmp" "$installer_url"
   if [[ "$init_system" == "systemd" ]]; then
-    bash "$installer_tmp" install </dev/null
+    run_cmd bash "$installer_tmp" install </dev/null
   else
-    ash "$installer_tmp" </dev/null
+    run_cmd ash "$installer_tmp" </dev/null
   fi
   [[ -x "$XRAY_BIN" ]] || die "Xray 安装失败：未找到 ${XRAY_BIN}。"
 }
@@ -943,7 +1713,7 @@ install_caddy() {
 
   info "安装 Caddy……"
   if command -v apk >/dev/null 2>&1; then
-    apk add --no-cache caddy caddy-openrc </dev/null
+    run_cmd apk add --no-cache caddy caddy-openrc </dev/null
   elif command -v apt-get >/dev/null 2>&1; then
     apt_update
     apt_install gnupg ca-certificates curl
@@ -955,16 +1725,16 @@ install_caddy() {
     apt_install caddy
   elif command -v dnf >/dev/null 2>&1; then
     if ! dnf copr --help >/dev/null 2>&1; then
-      dnf install -y 'dnf-command(copr)' </dev/null || dnf install -y dnf5-plugins </dev/null
+      run_cmd dnf install -y 'dnf-command(copr)' </dev/null || run_cmd dnf install -y dnf5-plugins </dev/null
     fi
-    dnf copr enable -y @caddy/caddy </dev/null
-    dnf install -y caddy </dev/null
+    run_cmd dnf copr enable -y @caddy/caddy </dev/null
+    run_cmd dnf install -y caddy </dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y yum-plugin-copr </dev/null
-    yum copr enable -y @caddy/caddy </dev/null
-    yum install -y caddy </dev/null
+    run_cmd yum install -y yum-plugin-copr </dev/null
+    run_cmd yum copr enable -y @caddy/caddy </dev/null
+    run_cmd yum install -y caddy </dev/null
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install caddy </dev/null
+    run_cmd zypper --non-interactive install caddy </dev/null
   else
     die "未找到受支持的包管理器，请先手动安装 Caddy。"
   fi
@@ -1318,7 +2088,7 @@ ${inbounds}
 EOF
 
   info "校验 Xray 配置……"
-  "$XRAY_BIN" run -test -config "$config_tmp"
+  run_cmd "$XRAY_BIN" run -test -config "$config_tmp"
 
   if [[ "$init_system" == "openrc" ]]; then
     shopt -s nullglob
@@ -1450,11 +2220,11 @@ start_service() {
     fi
     systemctl is-active --quiet "${name}.service" || die "${name} 服务未处于运行状态。"
   else
-    rc-update add "$name" default >/dev/null
+    run_cmd rc-update add "$name" default >/dev/null
     if rc-service "$name" status >/dev/null 2>&1; then
-      rc-service "$name" restart || die "${name} 重启失败，请运行 rc-service ${name} status 排查。"
+      run_cmd rc-service "$name" restart || die "${name} 重启失败，请运行 rc-service ${name} status 排查。"
     else
-      rc-service "$name" start || die "${name} 启动失败，请运行 rc-service ${name} status 排查。"
+      run_cmd rc-service "$name" start || die "${name} 启动失败，请运行 rc-service ${name} status 排查。"
     fi
     rc-service "$name" status >/dev/null 2>&1 || die "${name} 服务未处于运行状态。"
   fi
@@ -1468,6 +2238,9 @@ verify_https() {
   local -a pending=("${site_domains[@]}") next_pending=()
 
   if [[ "$skip_https_check" == "true" ]]; then
+    for domain in "${site_domains[@]}"; do
+      https_status["$domain"]="skipped"
+    done
     info "已跳过 HTTPS 证书就绪等待（--skip-https-check）。"
   else
     info "等待证书就绪（最多 90 秒）：${pending[*]}……"
@@ -1480,6 +2253,7 @@ verify_https() {
         code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
           --resolve "${domain}:${PORT}:127.0.0.1" "https://${domain}/" 2>/dev/null || true)"
         if [[ -n "$code" && "$code" != "000" ]]; then
+          https_status["$domain"]="ready"
           info "${domain} 的 HTTPS 已可用。"
         else
           next_pending+=("$domain")
@@ -1499,6 +2273,7 @@ verify_https() {
     done
 
     for domain in "${pending[@]}"; do
+      https_status["$domain"]="timeout"
       if [[ "$init_system" == "systemd" ]]; then
         warn "${domain} 的 HTTPS 暂不可用；请检查 DNS 解析、80/443 入站，并查看 journalctl -u caddy -n 50。"
       else
@@ -1509,8 +2284,10 @@ verify_https() {
 
   if uses_h3 && command -v ss >/dev/null 2>&1; then
     if ss -H -lunp "sport = :${PORT}" 2>/dev/null | grep -q '"caddy"'; then
+      udp_443_listening="true"
       info "Caddy 已在 UDP ${PORT} 监听（HTTP/3 可用）。"
     else
+      udp_443_listening="false"
       warn "未检测到 Caddy 在 UDP ${PORT} 上监听，ALPN h3 可能无法连通，请检查 Caddy 日志。"
     fi
   fi
@@ -1522,26 +2299,6 @@ print_status_hint() {
   else
     printf '查看状态：rc-service %s status\n' "$1"
   fi
-}
-
-print_reality_result() {
-  local uri_host="$server_address"
-  local import_link
-
-  [[ "$uri_host" == *:* ]] && uri_host="[${uri_host}]"
-  import_link="vless://${uuid}@${uri_host}:${PORT}?encryption=none&security=reality&sni=${reality_domain}&fp=${fingerprint}&pbk=${public_key}&sid=${short_id}&type=tcp&flow=xtls-rprx-vision#Xray-REALITY"
-
-  printf '\n\033[1;32m安装完成，Xray 正在运行。\033[0m\n\n'
-  printf '服务器地址：%s\n' "$server_address"
-  printf '端口：%s\n' "$PORT"
-  printf 'UUID：%s\n' "$uuid"
-  printf 'REALITY 公钥：%s\n' "$public_key"
-  printf 'Short ID：%s\n' "$short_id"
-  printf 'SNI：%s\n' "$reality_domain"
-  printf '客户端指纹：%s\n\n' "$fingerprint"
-  printf '客户端导入链接：\n%s\n\n' "$import_link"
-  printf '服务端配置：%s\n' "$CONFIG_FILE"
-  print_status_hint xray
 }
 
 # 用法：xhttp_extra_json <split|split-cdn|single>
@@ -1600,6 +2357,168 @@ cdn_query() {
   printf '%s' "$query"
 }
 
+build_links() {
+  local uri_host cdn_host
+
+  link_types=()
+  link_names=()
+  link_uris=()
+
+  if [[ "$mode" == "reality" ]]; then
+    uri_host="$server_address"
+    [[ "$uri_host" == *:* ]] && uri_host="[${uri_host}]"
+    link_types+=("reality")
+    link_names+=("Xray-REALITY")
+    link_uris+=("vless://${uuid}@${uri_host}:${PORT}?encryption=none&security=reality&sni=${reality_domain}&fp=${fingerprint}&pbk=${public_key}&sid=${short_id}&type=tcp&flow=xtls-rprx-vision#Xray-REALITY")
+    return 0
+  fi
+
+  cdn_host="${cdn_address:-$up_domain}"
+  case "$cdn_mode" in
+    none)
+      link_types+=("direct")
+      link_names+=("Xray-XHTTP")
+      link_uris+=("$(xhttp_link "$up_domain" stream-up Xray-XHTTP split)")
+      ;;
+    up)
+      link_types+=("direct" "cdn_up" "cdn_full")
+      link_names+=("Xray-XHTTP" "Xray-XHTTP-CDN" "Xray-XHTTP-CDN-Full")
+      link_uris+=(
+        "$(xhttp_link "$up_domain" stream-up Xray-XHTTP split)"
+        "$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN split "$(cdn_query)")"
+        "$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN-Full single "$(cdn_query)")"
+      )
+      ;;
+    full)
+      link_types+=("cdn_full")
+      link_names+=("Xray-XHTTP-CDN")
+      link_uris+=("$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN single "$(cdn_query)")")
+      ;;
+    down)
+      link_types+=("hybrid_main" "hybrid_test")
+      link_names+=("Xray-Hybrid" "Xray-Hybrid-Test")
+      link_uris+=(
+        "$(xhttp_link "$up_domain" stream-up Xray-Hybrid split-cdn)"
+        "$(xhttp_link "$up_domain" stream-up Xray-Hybrid-Test split)"
+      )
+      ;;
+  esac
+}
+
+print_install_json() {
+  local i first="true" domain
+  local -a site_dir_paths=()
+
+  for domain in "${site_domains[@]}"; do
+    site_dir_paths+=("${SITE_ROOT}/${domain}")
+  done
+
+  json_emitted="true"
+  printf '{'
+  printf '"action":"install",'
+  printf '"ok":true,'
+  printf '"mode":%s,' "$(json_string "$mode")"
+  printf '"init_system":%s,' "$(json_string "$init_system")"
+  printf '"config":{'
+  if [[ "$mode" == "reality" ]]; then
+    printf '"domain":%s,' "$(json_string "$reality_domain")"
+    printf '"address":%s,' "$(json_string "$server_address")"
+    printf '"port":%s,' "$PORT"
+    printf '"fingerprint":%s' "$(json_string "$fingerprint")"
+  else
+    printf '"cdn_mode":%s,' "$(json_string "$cdn_mode")"
+    printf '"up_domain":%s,' "$(json_string "$up_domain")"
+    printf '"down_domain":%s,' "$(json_nullable_string "$down_domain")"
+    printf '"cdn_address":%s,' "$(json_nullable_string "$cdn_address")"
+    printf '"port":%s,' "$PORT"
+    printf '"fingerprint":%s,' "$(json_string "$fingerprint")"
+    printf '"up_alpn":%s,' "$(json_string "$up_alpn")"
+    printf '"down_alpn":%s,' "$(json_string "$down_alpn")"
+    printf '"ech":%s,' "$(json_bool "$([[ "$ech" == "true" ]] && echo true || echo false)")"
+    printf '"ech_config":%s,' "$(json_nullable_string "$([[ "$ech" == "true" ]] && printf '%s' "$ech_config" || true)")"
+    printf '"vless_enc":%s,' "$(json_bool "$([[ "$vless_enc" == "on" ]] && echo true || echo false)")"
+    printf '"xpadding_obfs":%s' "$(json_bool "$([[ "$xpadding_obfs" == "on" ]] && echo true || echo false)")"
+  fi
+  printf '},'
+
+  printf '"credentials":{'
+  printf '"uuid":%s,' "$(json_string "$uuid")"
+  if [[ "$mode" == "reality" ]]; then
+    printf '"public_key":%s,' "$(json_string "$public_key")"
+    printf '"short_id":%s,' "$(json_string "$short_id")"
+    printf '"sni":%s' "$(json_string "$reality_domain")"
+  else
+    printf '"xhttp_path":%s,' "$(json_string "$xhttp_path")"
+    printf '"xpadding_header":%s,' "$(json_nullable_string "$xpadding_header")"
+    printf '"xsession_header":%s,' "$(json_nullable_string "$xsession_header")"
+    printf '"xseq_header":%s,' "$(json_nullable_string "$xseq_header")"
+    printf '"vless_encryption":%s,' "$(json_string "$vless_encryption")"
+    printf '"vless_flow":%s' "$(json_nullable_string "$vless_flow")"
+  fi
+  printf '},'
+
+  printf '"links":['
+  for i in "${!link_uris[@]}"; do
+    [[ "$first" == "true" ]] || printf ','
+    first="false"
+    printf '{"type":%s,"name":%s,"uri":%s}' \
+      "$(json_string "${link_types[i]}")" \
+      "$(json_string "${link_names[i]}")" \
+      "$(json_string "${link_uris[i]}")"
+  done
+  printf '],'
+
+  printf '"files":{'
+  printf '"xray_config":%s' "$(json_string "$CONFIG_FILE")"
+  if [[ "$mode" != "reality" ]]; then
+    printf ',"caddy_config":%s' "$(json_string "$CADDY_FILE")"
+    printf ',"site_dirs":%s' "$(json_string_array "${site_dir_paths[@]}")"
+  fi
+  printf '},'
+
+  printf '"checks":{'
+  if [[ "$mode" == "reality" ]]; then
+    printf '"reality_tls_ping":%s' "$(json_string "$reality_tls_ping_status")"
+  else
+    printf '"https":{'
+    first="true"
+    for domain in "${site_domains[@]}"; do
+      [[ "$first" == "true" ]] || printf ','
+      first="false"
+      printf '%s:%s' "$(json_string "$domain")" "$(json_string "${https_status[$domain]:-unknown}")"
+    done
+    printf '}'
+    if [[ "$udp_443_listening" == "true" || "$udp_443_listening" == "false" ]]; then
+      printf ',"udp_443_listening":%s' "$udp_443_listening"
+    else
+      printf ',"udp_443_listening":null'
+    fi
+  fi
+  printf '},'
+
+  printf '"warnings":%s' "$(json_string_array "${collected_warnings[@]}")"
+  printf '}\n'
+}
+
+print_reality_result() {
+  if [[ "$json_output" == "true" ]]; then
+    print_install_json
+    return 0
+  fi
+
+  printf '\n\033[1;32m安装完成，Xray 正在运行。\033[0m\n\n'
+  printf '服务器地址：%s\n' "$server_address"
+  printf '端口：%s\n' "$PORT"
+  printf 'UUID：%s\n' "$uuid"
+  printf 'REALITY 公钥：%s\n' "$public_key"
+  printf 'Short ID：%s\n' "$short_id"
+  printf 'SNI：%s\n' "$reality_domain"
+  printf '客户端指纹：%s\n\n' "$fingerprint"
+  printf '客户端导入链接：\n%s\n\n' "${link_uris[0]}"
+  printf '服务端配置：%s\n' "$CONFIG_FILE"
+  print_status_hint xray
+}
+
 print_cdn_checklist() {
   local cdn_dom i
   cdn_dom="$(cdn_domain)"
@@ -1641,7 +2560,12 @@ print_cdn_checklist() {
 }
 
 print_xhttp_result() {
-  local direct_link cdn_link full_link main_link cdn_host="${cdn_address:-$up_domain}" site_dirs="" domain
+  local site_dirs="" domain
+
+  if [[ "$json_output" == "true" ]]; then
+    print_install_json
+    return 0
+  fi
 
   for domain in "${site_domains[@]}"; do
     site_dirs+="${site_dirs:+、}${SITE_ROOT}/${domain}"
@@ -1665,13 +2589,7 @@ print_xhttp_result() {
       "$xpadding_header" "$xsession_header" "$xseq_header"
   fi
   printf '客户端指纹：%s\n' "$fingerprint"
-  if [[ "$cdn_mode" == "full" ]]; then
-    printf 'ALPN：%s\n' "$up_alpn"
-  elif [[ "$up_alpn" == "$down_alpn" ]]; then
-    printf 'ALPN：%s（上行与下行）\n' "$up_alpn"
-  else
-    printf 'ALPN：上行 %s，下行 %s\n' "$up_alpn" "$down_alpn"
-  fi
+  printf 'ALPN：%s\n' "$(alpn_display)"
   if [[ "$vless_encryption" != "none" ]]; then
     printf 'VLESS Encryption（客户端）：%s\n' "$vless_encryption"
     printf 'Flow：%s\n' "$vless_flow"
@@ -1680,38 +2598,31 @@ print_xhttp_result() {
 
   case "$cdn_mode" in
     none)
-      direct_link="$(xhttp_link "$up_domain" stream-up Xray-XHTTP split)"
       printf '传输模式：stream-up（上下行分离）\n\n'
-      printf '客户端导入链接：\n%s\n\n' "$direct_link"
+      printf '客户端导入链接：\n%s\n\n' "${link_uris[0]}"
       ;;
     up)
-      direct_link="$(xhttp_link "$up_domain" stream-up Xray-XHTTP split)"
-      cdn_link="$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN split "$(cdn_query)")"
-      full_link="$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN-Full single "$(cdn_query)")"
       printf '传输模式：直连链接 stream-up；CDN 链接 packet-up\n\n'
-      printf '直连链接（现在即可使用；CDN 出问题时也可作为备用）：\n%s\n\n' "$direct_link"
-      printf '上行 CDN 链接（将 %s 切换为橙云后日常使用；下行仍直连）：\n%s\n\n' "$up_domain" "$cdn_link"
-      printf '全程 CDN 应急链接（本机 IP 被封、直连不通时使用；所有流量经过 Cloudflare）：\n%s\n\n' "$full_link"
+      printf '直连链接（现在即可使用；CDN 出问题时也可作为备用）：\n%s\n\n' "${link_uris[0]}"
+      printf '上行 CDN 链接（将 %s 切换为橙云后日常使用；下行仍直连）：\n%s\n\n' "$up_domain" "${link_uris[1]}"
+      printf '全程 CDN 应急链接（本机 IP 被封、直连不通时使用；所有流量经过 Cloudflare）：\n%s\n\n' "${link_uris[2]}"
       print_cdn_checklist
       printf '\n'
       ;;
     full)
-      full_link="$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN single "$(cdn_query)")"
       printf '传输模式：packet-up（上下行都经过 Cloudflare）\n\n'
       if [[ "$ech" == "true" || -n "$cdn_address" ]]; then
-        printf '客户端导入链接（将 %s 切换为橙云后使用）：\n%s\n\n' "$up_domain" "$full_link"
+        printf '客户端导入链接（将 %s 切换为橙云后使用）：\n%s\n\n' "$up_domain" "${link_uris[0]}"
       else
-        printf '客户端导入链接（灰云时直连本机，可先测试；切换为橙云后改为经过 Cloudflare）：\n%s\n\n' "$full_link"
+        printf '客户端导入链接（灰云时直连本机，可先测试；切换为橙云后改为经过 Cloudflare）：\n%s\n\n' "${link_uris[0]}"
       fi
       print_cdn_checklist
       printf '\n'
       ;;
     down)
-      main_link="$(xhttp_link "$up_domain" stream-up Xray-Hybrid split-cdn)"
-      direct_link="$(xhttp_link "$up_domain" stream-up Xray-Hybrid-Test split)"
       printf '传输模式：上行 stream-up；下行 GET 流\n\n'
-      printf '主链接（将 %s 切换为橙云后使用）：\n%s\n\n' "$down_domain" "$main_link"
-      printf '测试链接（下行不带 ECH；切换橙云前上下行都直连本机，用于确认服务端正常）：\n%s\n\n' "$direct_link"
+      printf '主链接（将 %s 切换为橙云后使用）：\n%s\n\n' "$down_domain" "${link_uris[0]}"
+      printf '测试链接（下行不带 ECH；切换橙云前上下行都直连本机，用于确认服务端正常）：\n%s\n\n' "${link_uris[1]}"
       print_cdn_checklist
       printf '  客户端要求：较新的 Xray 内核（需支持 VLESS Encryption、XHTTP 上的 Vision、Padding 混淆、ECH 和 downloadSettings）；\n'
       printf '  客户端所在网络需同时有 IPv4 和 IPv6。\n\n'
@@ -1719,11 +2630,11 @@ print_xhttp_result() {
   esac
   if [[ "$mode" == "xhttp" ]]; then
     if [[ "$vless_enc" == "on" && "$xpadding_obfs" == "on" ]]; then
-      printf '客户端要求：所有链接都启用了 VLESS Encryption + Vision 和 XHTTP Padding 混淆，需要较新的 Xray 内核。\n\n'
+      printf '客户端要求：所有链接都启用了 VLESS Encryption + Vision 和 XHTTP Padding 混淆，需要较新的 Xray 内核（2026-07+）。\n\n'
     elif [[ "$vless_enc" == "on" ]]; then
       printf '客户端要求：所有链接都启用了 VLESS Encryption + Vision，需要较新的 Xray 内核。\n\n'
     elif [[ "$xpadding_obfs" == "on" ]]; then
-      printf '客户端要求：所有链接都启用了 XHTTP Padding 混淆，需要较新的 Xray 内核（旧客户端可加 --xpadding-obfs off 重装）。\n\n'
+      printf '客户端要求：所有链接都启用了 XHTTP Padding 混淆，需要较新的 Xray 内核（2026-07+；旧客户端可加 --xpadding-obfs off 重装）。\n\n'
     fi
   fi
   if uses_h3; then
@@ -1752,11 +2663,14 @@ main() {
   detect_init_system
   select_mode
   validate_fingerprint
+
   if [[ "$mode" == "reality" ]]; then
     prompt_domain
-    validate_domain "$reality_domain" || die "REALITY 域名格式不正确。"
-    [[ -z "$server_address" ]] || validate_address "$server_address" ||
-      die "服务器地址格式不正确。"
+    if [[ "$address_cli" == "true" && -n "$server_address" ]]; then
+      validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
+    fi
+    # 提前探测公网 IP（若已有 curl），方便交互高级选项与总览直接显示探测结果。
+    probe_public_ips
   else
     [[ "$mode" == "hybrid" ]] || prompt_cdn_mode
     prompt_xhttp_domains
@@ -1765,16 +2679,27 @@ main() {
     configure_xpadding_obfs
     configure_alpn
   fi
-  check_ports
-  confirm_overwrite
-  [[ "$mode" == "reality" ]] || confirm_caddy_overwrite
+
+  prompt_advanced_options
+  finalize_options
+  run_preflight_checks
+
+  if [[ "$check_only" == "true" ]]; then
+    handle_check_mode
+  fi
+
+  confirm_and_authorize_execution
+
   install_dependencies
   if [[ "$mode" == "reality" ]]; then
-    [[ -n "$server_address" ]] || detect_public_address
+    resolve_server_address
   else
-    [[ "$mode" != "hybrid" ]] || require_public_ipv6
-    check_domain_dns
+    if [[ "$public_ips_probed" != "true" ]]; then
+      [[ "$mode" != "hybrid" ]] || require_public_ipv6
+      check_domain_dns
+    fi
   fi
+
   install_xray
   if [[ "$mode" != "reality" ]]; then
     install_caddy
@@ -1795,13 +2720,18 @@ main() {
   start_service xray
 
   if [[ "$mode" == "reality" ]]; then
-    if ! "$XRAY_BIN" tls ping "${reality_domain}:443" >/dev/null 2>&1; then
+    if "$XRAY_BIN" tls ping "${reality_domain}:443" >/dev/null 2>&1; then
+      reality_tls_ping_status="ok"
+    else
+      reality_tls_ping_status="failed"
       warn "Xray 未能确认伪装站点的 TLS 可用性；节点可能仍能启动，但建议更换支持 TLS 1.3 的目标域名。"
     fi
+    build_links
     print_reality_result
   else
     start_service caddy
     verify_https
+    build_links
     print_xhttp_result
   fi
 }

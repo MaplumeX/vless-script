@@ -64,6 +64,12 @@ sudo apk add --no-cache bash curl &&
 - 选 2：先选 CDN 方式（默认不走 CDN），再输入上行和下行域名；全程走 CDN 时只输入一个域名；
 - 选 3：依次输入上行域名、下行域名和可选的优选地址。
 
+填完基础参数后，脚本会提供一次折叠的**“修改高级选项”**入口（默认回车跳过，需要时可在这里调整
+REALITY 服务器地址、XHTTP 混淆开关、直连 VLESS Encryption、ALPN `h2`/`h3`、客户端 TLS 指纹和
+ECH 配置），随后执行只读预检并打印**配置与预检总览**，经你确认后才开始安装或覆写配置。
+如果在交互终端里只传了部分参数（例如 `sudo bash install.sh --mode xhttp`），脚本只会跳过已传入的项，
+其余选项仍按向导询问。
+
 域名只填域名本身，不要带 `https://`、端口、路径或通配符。
 
 > [!IMPORTANT]
@@ -78,13 +84,19 @@ cd vless-script
 sudo ./install.sh
 ```
 
-## 非交互安装
+## 非交互安装与只读预检
 
-通过参数传入方案和域名即可直接运行，未指定的可选参数会自动采用默认值，不再弹出选择菜单。
-在自动化脚本或 AI agent 环境中，建议加上 `--non-interactive`，确保即使分配了伪终端也不会进入任何交互提示（缺参或已有配置且未加 `--force` 时直接报错退出）：
+在自动化脚本或 AI agent 环境中，传入 `--non-interactive` 即可彻底禁止交互提示（未指定的可选参数自动
+采用默认值，缺少必填参数、参数冲突或存在未授权覆盖时直接报错退出）。也可以加上 `--check` 先做只读预检，
+或加 `--json` 让 stdout 只输出单个结构化 JSON 对象（日志全部输出到 stderr，`--json` 自动启用
+`--non-interactive`）：
 
 ```bash
 URL=https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh
+
+# 只读预检（不装包、不改配置，以 JSON 输出环境、端口、已有配置、IPv6 与 DNS 状态）
+curl -fsSL "$URL" | sudo bash -s -- --check --json --mode xhttp \
+  --up-domain up.example.com --down-domain down.example.com
 
 # REALITY
 curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode reality --domain www.example.com
@@ -101,7 +113,8 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode hybrid \
   --up-domain up.example.com --down-domain down.example.net
 ```
 
-已有 Xray 配置时，非交互模式需要加 `--force` 才会覆盖，见下文“重新安装”。
+已有 Xray 配置或非本脚本生成的 `/etc/caddy/Caddyfile` 时，非交互模式需要加 `--force`（或按需分别加
+`--force-xray` / `--force-caddy`）才会覆盖，见下文“重新安装与切换方案”。
 
 ## 参数
 
@@ -119,12 +132,16 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode hybrid \
 | `--ech-config` | XHTTP、hybrid | ECH 配置来源，默认 `cloudflare-ech.com+https://dns.alidns.com/dns-query`；指定时自动启用 ECH |
 | `--vless-enc` | XHTTP | `on` / `off`，是否启用 VLESS Encryption + Vision；经过 CDN 时默认 `on`，否则默认 `off` |
 | `--xpadding-obfs` | XHTTP | `on` / `off`，是否启用 XHTTP 混淆（Padding 混淆 + Session ID / Seq 移入请求头），默认 `on`；hybrid 固定启用 |
-| `--fingerprint` | 全部 | 客户端 TLS 指纹，默认 `chrome`；`unsafe`（原生 Go TLS）只能用于 XHTTP |
+| `--fingerprint` | 全部 | 客户端 TLS 指纹，默认 `chrome`；`unsafe`（原生 Go TLS）仅可用于 XHTTP / hybrid（经过 CDN 时不建议） |
 | `--alpn` | XHTTP、hybrid | 客户端连接的 ALPN（`h2` 或 `h3`，默认 `h2`），同时作用于上行和下行；`h3` 走 QUIC / UDP 443 |
 | `--up-alpn` | XHTTP、hybrid | 仅设置上行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn` |
-| `--down-alpn` | XHTTP、hybrid | 仅设置下行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn`；`--cdn full` 时忽略 |
-| `-f, --force` | 全部 | 不询问，直接覆盖已有的 Xray / Caddy 配置 |
-| `--non-interactive` | 全部 | 禁止所有交互提示（适合脚本或 AI agent）；缺参或已有配置且未加 `--force` 时直接报错退出 |
+| `--down-alpn` | XHTTP、hybrid | 仅设置下行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn`；`--cdn full` 时不可用 |
+| `-f, --force` | 全部 | 无交互覆盖已有的 Xray 配置与非本脚本生成的 Caddy 配置 |
+| `--force-xray` | 全部 | 仅允许无交互覆盖已有 Xray 配置（保留对非托管 Caddy 配置的保护） |
+| `--force-caddy` | XHTTP、hybrid | 仅允许无交互覆盖非本脚本生成的 Caddy 配置 |
+| `--non-interactive` | 全部 | 禁止所有交互提示（适合脚本或 AI agent）；缺参或存在未授权覆盖时直接报错退出 |
+| `--check` | 全部 | 只读预检模式：检查参数、端口、已有配置、公网 IPv6 与 DNS 等，不装包、不改动系统 |
+| `--json` | 全部 | 将预检或安装结果以单个 JSON 对象输出到 stdout（日志输出到 stderr），自动启用 `--non-interactive` |
 | `--skip-https-check` | XHTTP、hybrid | 跳过安装完成后等待 Caddy HTTPS 证书就绪的检查 |
 | `-h, --help` | — | 显示帮助 |
 
@@ -133,8 +150,9 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode hybrid \
 - 未指定 `--mode` 时：给出 `--cdn`、`--up-domain` 或 `--down-domain` 视为 XHTTP，只给出
   `--domain` 视为 REALITY，否则显示菜单；
 - hybrid 必须显式指定 `--mode hybrid` 或在菜单中选择。它固定启用 VLESS Encryption、Vision、
-  XHTTP Padding 混淆和 ECH，传入 `--cdn`、`--no-ech`、`--vless-enc off` 或 `--xpadding-obfs off`
-  会被忽略；
+  XHTTP Padding 混淆和 ECH；与当前方案冲突的参数（例如 REALITY 传 XHTTP 参数，或 hybrid 传
+  `--cdn`、`--no-ech`、`--vless-enc off`、`--xpadding-obfs off`，或 `--cdn full` 传
+  `--down-domain` / `--down-alpn`）会**直接报错退出**，不会静默忽略；
 - `--fingerprint` 的全部可选值见 `bash install.sh --help`。
 
 ## 安装完成后
@@ -160,8 +178,9 @@ Cloudflare 设置清单。
 ## 重新安装与切换方案
 
 - 每次运行都会生成新的凭据，旧的导入链接随之失效；
-- 已有 Xray 配置（XHTTP 和 hybrid 还包括非本脚本生成的 `/etc/caddy/Caddyfile`）时，交互模式会先询问，
-  非交互模式需要加 `--force`。覆盖时不保留备份；
+- 已有 Xray 配置或非本脚本生成的 `/etc/caddy/Caddyfile` 时，脚本会同时检出两者：交互模式会在
+  总览确认前明确提醒，非交互模式会一次性列出缺失的授权，需要加 `--force`（或分别用 `--force-xray`、
+  `--force-caddy` 精确授权）。覆盖时不保留备份；
 - REALITY → XHTTP / hybrid、XHTTP ↔ hybrid：直接重新运行，选择新方案即可，然后按新方案调整 DNS；
 - XHTTP / hybrid → REALITY：先停用 Caddy，再重新运行并选择 REALITY：
 

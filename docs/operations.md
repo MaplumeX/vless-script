@@ -20,7 +20,8 @@
   旧配置与新配置合并冲突，脚本会先删除目录中的旧 JSON 配置，再写入单个 `config.json`。两种情况都不
   保留备份；
 - **Caddyfile**：首行带有 `# Managed by vless-reality install.sh` 标记时直接覆盖；没有标记时，交互模式
-  会先询问，非交互模式需要加 `--force`；
+  会在总览确认前提醒，非交互模式需要加 `--force` 或 `--force-caddy`（如果仅需覆盖已有 Xray 配置并保护
+  非托管的 Caddyfile，可使用 `--force-xray`）；
 - **伪装站点目录**：已存在时不改动其中的内容。
 
 ## 路由规则
@@ -167,5 +168,5 @@ NAT、多出口或代理环境可能影响自动探测。REALITY 方案重新运
 连接的 IP 或域名：
 
 ```bash
-sudo bash install.sh --mode reality --domain www.example.com --address node.example.net --force
+sudo bash install.sh --non-interactive --mode reality --domain www.example.com --address node.example.net --force
 ```

@@ -16,7 +16,7 @@
 或者排查节点连不上的问题：**先完整阅读 [`skills/vless-deploy/SKILL.md`](skills/vless-deploy/SKILL.md)，
 再按其中的步骤执行**。其中几条硬性要求：
 
-- 只有用户明确同意后，才能使用 `--force` 或停用 Caddy；
+- 只有用户明确同意后，才能使用 `--force` / `--force-xray` / `--force-caddy` 或停用 Caddy；
 - `vless://` 导入链接属于凭据，只交给用户本人；
 - 两个域名的伪装站必须各不相同，并且每次部署都要重新创作。
 

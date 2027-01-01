@@ -19,11 +19,11 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 ## 0. 先弄清楚在哪台机器上执行
 
-- agent 就运行在目标服务器上：直接 `sudo bash ./install.sh --non-interactive …`。
+- agent 就运行在目标服务器上：直接 `sudo bash ./install.sh --json …`（`--json` 自动启用 `--non-interactive`）。
 - agent 在本地、服务器通过 SSH 访问：始终加 `-o BatchMode=yes` 避免 SSH 卡在首次连接的主机指纹确认或密码提示；把本仓库的脚本通过标准输入传过去，保证执行的是当前检出的版本，而不是 GitHub 上的版本：
 
   ```bash
-  ssh -o BatchMode=yes <host> 'sudo bash -s -- --non-interactive --mode xhttp --up-domain … --down-domain …' < install.sh
+  ssh -o BatchMode=yes <host> 'sudo bash -s -- --json --mode xhttp --up-domain … --down-domain …' < install.sh
   ```
 
   后续的检查和写伪装站文件同样通过 `ssh -o BatchMode=yes <host> '…'` 执行。
@@ -70,80 +70,80 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 全部 XHTTP 方案默认启用混淆（`--xpadding-obfs on`，用随机自定义请求头和 `tokenish` 替换默认的
 `x_padding=XXXX…`，并把 Session ID 和 Seq 从 URL 路径移入随机请求头），需要较新的 Xray 内核
-（2026-07+）。用户的旧客户端或第三方内核不支持时，可以加 `--xpadding-obfs off` 关闭。
+（2026-07+）。部署 XHTTP / hybrid 前，**先向用户确认客户端软件和内核版本**（例如使用最新 Xray 内核的
+v2rayN/v2rayNG，还是旧客户端 / mihomo）：旧客户端或第三方内核不支持时，XHTTP 可提前加
+`--xpadding-obfs off`（以及按需加 `--vless-enc off` / `--no-ech`），避免装完连不上再重装。
 
 不经过 CDN 时默认不启用 VLESS Encryption；用户明确想要 Vision 的填充时，可以加 `--vless-enc on`。
 
 hybrid 收集 `--up-domain` 和 `--down-domain`（建议用不同的主域名），可选 `--cdn-address`（不能是
-IPv6）。它固定启用 ECH、VLESS Encryption、Vision 和 Padding 混淆，不接受 `--cdn`、`--no-ech`、
-`--vless-enc off` 和 `--xpadding-obfs off`。执行前要和用户确认 DNS：上行域名只配指向本机 IPv6 的 AAAA，
+IPv6）。它固定启用 ECH、VLESS Encryption、Vision 和 Padding 混淆，传入 `--cdn`、`--no-ech`、
+`--vless-enc off` 或 `--xpadding-obfs off` 会**直接报错退出**。执行前要和用户确认 DNS：上行域名只配指向本机 IPv6 的 AAAA，
 下行域名只配指向本机 IPv4 的 A，两者都先保持灰云。
 REALITY 方案在 NAT 或多出口环境下，可以额外用 `--address` 指定客户端实际连接的地址。
 
-XHTTP 和 hybrid 方案的 ALPN 默认在上下行都为 `h2`（TCP + TLS），仅通过命令行参数调整：
+XHTTP 和 hybrid 方案的 ALPN 默认在上下行都为 `h2`（TCP + TLS），可用命令行参数调整：
 `--alpn h2|h3` 同时设置上下行，`--up-alpn h2|h3` 与 `--down-alpn h2|h3` 可分别覆盖上行和下行
-（`--cdn full` 时忽略 `--down-alpn`）。用户要求启用 `h3` 时，要提醒其确认云安全组放行 UDP 443，
+（`--cdn full` 时传入 `--down-alpn` 会直接报错）。用户要求启用 `h3` 时，要提醒其确认云安全组放行 UDP 443，
 并说明 uTLS 指纹（`--fingerprint`）对 `h3` 连接不生效、部分网络可能对 UDP/QUIC 限速。
 
 客户端 TLS 指纹默认是 `chrome`，这是 Xray 官方推荐的主流做法，一般不用改。用户明确
-希望不用 uTLS 时，XHTTP 方案可以加 `--fingerprint unsafe`（原生 Go TLS）。这时要告诉
+希望不用 uTLS 时，XHTTP / hybrid 方案可以加 `--fingerprint unsafe`（原生 Go TLS）。这时要告诉
 用户：Xray 官方不推荐这样做，非 Xray 内核的客户端也可能不认识这个值，经过 Cloudflare CDN 时
-更不建议使用。REALITY 方案不能用 `unsafe`。连接出现握手卡顿时，可以试试 `--fingerprint firefox`。
+更不建议使用。REALITY 方案不能用 `unsafe`（传入会直接报错）。连接出现握手卡顿时，可以试试 `--fingerprint firefox`。
 
 ## 2. 部署前检查（只读）
 
-在目标机上执行，把发现的问题告诉用户，再决定是否继续（非 root 用户需要 `sudo` 才能看到 `ss -p` 的进程名）：
+先确认具备 root 或免密 sudo，然后直接调用 `install.sh` 内置的只读预检模式（`--check --json`）。
+它不会安装软件包，也不会改动任何文件或服务，一次返回环境、端口占用、已有配置、公网 IP、DNS 和
+REALITY 目标站点的完整结构化结果：
 
 ```bash
-id -u; [ "$(id -u)" -eq 0 ] || sudo -n true    # 确认是 root 或具备免密 sudo
-cat /etc/os-release; ps -p 1 -o comm=          # 发行版与 systemd/OpenRC
-sudo ss -ltnp 'sport = :443'; sudo ss -ltnp 'sport = :80' # 端口占用
-ls /usr/local/etc/xray/*.json 2>/dev/null       # 已有 Xray 配置
-head -n 1 /etc/caddy/Caddyfile 2>/dev/null      # 已有 Caddy 配置及是否由本脚本生成
+id -u; [ "$(id -u)" -eq 0 ] || sudo -n true
+# 本地执行（远端则用 ssh -o BatchMode=yes <host> 'sudo bash -s -- --check --json …' < install.sh）
+sudo bash ./install.sh --check --json --mode <reality|xhttp|hybrid> <已确定的参数>
 ```
 
-- REALITY：
-  - 目标域名不能是用户自己的节点域名；
-  - 目标域名应支持 TLS 1.3 和 h2：
-    `curl -sI --tlsv1.3 --http2 https://<域名> -o /dev/null -w '%{http_version}\n'`；
-  - 避免容易让节点被滥用为转发器的 CDN 目标。
-- XHTTP：
-  - 用 `getent ahosts <域名>` 对比 `curl -4s https://api.ipify.org` 的结果，确认两个
-    域名都已解析到本机（经过 CDN 时可以例外，但要提醒用户证书申请可能失败）；
-  - TCP 80 不能被 Caddy 以外的程序占用；使用 `h3` 时用 `sudo ss -lunp 'sport = :443'` 确认 UDP 443 未被其他程序占用；
-  - 提醒用户在云安全组中放行 TCP 80、TCP 443（使用 `h3` 时还要放行 UDP 443）。
-- hybrid：除 XHTTP 的检查外，
-  - `curl -6s https://api64.ipify.org` 必须返回本机公网 IPv6，否则脚本会退出；
-  - `getent ahosts <上行域名>` 只应出现本机 IPv6，`getent ahosts <下行域名>` 只应出现本机 IPv4；
-  - 提醒用户云安全组对 IPv6 也要放行 TCP 80、443（上行用 `h3` 时还需对 IPv6 放行 UDP 443）。
-- 443 被 Caddy 占用而用户要装 REALITY（即从 XHTTP 或 hybrid 切回 REALITY）：脚本会拒绝执行。
-  先征得用户同意，再执行 `systemctl disable --now caddy`，或在 OpenRC 上执行
-  `rc-service caddy stop && rc-update del caddy default`。Caddy 上可能还托管着别的站点，
-  不要擅自停掉。
+检查返回的 JSON（stderr 为人类可读日志，stdout 为单个 JSON 对象）：
+
+- `blockers` 非空（退出码为 1）：存在阻止安装的硬错误，先告诉用户并解决后再继续：
+  - 443 被 Caddy 占用而用户要装 REALITY（从 XHTTP / hybrid 切回 REALITY）：先征得用户同意，
+    再执行 `systemctl disable --now caddy`（OpenRC：`rc-service caddy stop && rc-update del caddy default`）。
+    Caddy 上可能还托管着别的站点，不要擅自停掉；
+  - `hybrid` 未检测到本机公网 IPv6：无法部署 hybrid，需先开启公网 IPv6 或改选其他方案；
+  - 其他进程占用了 TCP 80 / 443 / 30001（或启用 `h3` 时的 UDP 443）：告知用户具体进程，不要擅自杀进程。
+- `overwrite_required`（含 `xray` 和 `caddy` 两个独立布尔值）与 `existing`：
+  - `overwrite_required.xray` 为 `true`：存在已有 Xray 配置；
+  - `overwrite_required.caddy` 为 `true`：存在**非本脚本生成**的 `/etc/caddy/Caddyfile`（其中可能运行着用户的其他业务站点，风险更高，必须单独说明）；
+  - `existing.non_empty_site_dirs` 非空：已有伪装站目录内已有文件，脚本和 agent 都不要擅自覆盖。
+- `warnings` 与 `detected`：把其中的 DNS 不匹配、REALITY 目标站检查告警（`detected.reality_target`）告知用户，并按方案提醒云安全组需放行的端口（REALITY：TCP 443；XHTTP：TCP 80/443，启用 `h3` 时加 UDP 443；hybrid：IPv4 与 IPv6 的 TCP 80/443，对应协议栈启用 `h3` 时加 UDP 443）。
 
 ## 3. 执行脚本
 
-agent 执行时**必须始终加上 `--non-interactive`**，并通过参数传入所需选项。即使工具分配了 PTY（存在 `/dev/tty`），`--non-interactive` 也会彻底禁止交互提示：未传的可选参数采用默认值，缺少必填参数或遇到已有配置且未加 `--force` 时立即报错退出，不会卡死等待输入：
+agent 执行时**推荐始终加上 `--json`**（自动启用 `--non-interactive`）。即使工具分配了 PTY（存在 `/dev/tty`），
+也不会触发任何交互提示；安装日志全部输出到 stderr，stdout 只输出单个合法 JSON 对象（出错时同样返回
+`{"action":"install","ok":false,"error":"..."}` 并以非 0 退出）：
 
 ```bash
-sudo bash ./install.sh --non-interactive --mode reality --domain <目标域名> [--address <地址>]
-sudo bash ./install.sh --non-interactive --mode xhttp --up-domain <上行域名> --down-domain <下行域名> \
+sudo bash ./install.sh --json --mode reality --domain <目标域名> [--address <地址>]
+sudo bash ./install.sh --json --mode xhttp --up-domain <上行域名> --down-domain <下行域名> \
   [--cdn up [--cdn-address <优选地址>] [--no-ech]] [--vless-enc on|off] [--xpadding-obfs on|off] \
   [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3] [--skip-https-check]
-sudo bash ./install.sh --non-interactive --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] \
+sudo bash ./install.sh --json --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] \
   [--vless-enc on|off] [--xpadding-obfs on|off] [--alpn h2|h3] [--up-alpn h2|h3] [--skip-https-check]
-sudo bash ./install.sh --non-interactive --mode hybrid --up-domain <上行域名> --down-domain <下行域名> \
+sudo bash ./install.sh --json --mode hybrid --up-domain <上行域名> --down-domain <下行域名> \
   [--cdn-address <IPv4 优选地址>] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3] [--skip-https-check]
 ```
 
-- `--skip-https-check`：XHTTP / hybrid 安装完成后默认会合并等待最多 90 秒确认所有域名的 HTTPS 证书就绪；如果已知 DNS 尚未生效或仅预部署服务器，可以加上此参数跳过等待，避免拖长执行时间。
-- `--force` 会直接覆盖现有的 Xray 配置，以及不是本脚本生成的 Caddyfile，不保留备份；
-  旧的导入链接也会随之失效。只有用户明确同意覆盖后才能加。没加 `--force` 时脚本报
-  "已存在 … 配置"，就把这一情况告诉用户并询问，不要自行重试加上 `--force`。
+- **细粒度覆盖授权**：
+  - 只有用户明确同意覆盖已有配置后，才能传覆盖参数；不要自行重试添加。
+  - 若用户只同意覆盖旧 Xray 配置、未同意覆盖非本脚本生成的 `/etc/caddy/Caddyfile`，**只加 `--force-xray`**（保留对非托管 Caddy 配置的保护）；
+  - 若仅需覆盖非托管 Caddyfile，加 `--force-caddy`；两者都经用户明确同意覆盖时，再加 `--force`。
+- **结构化结果读取**：从 stdout 的 JSON 直接获取 `links`（含每条链接的 `type`、`name`、`uri`）、`credentials.xhttp_path`、`files.site_dirs`、`checks.https`（逐域名标注 `ready` / `timeout` / `skipped`）、`checks.udp_443_listening` 与 `warnings`，无需再解析带颜色文本或额外 `sudo grep` 读取 `config.json`。
+- `--skip-https-check`：XHTTP / hybrid 安装完成后默认会合并等待最多 90 秒确认所有域名的 HTTPS 证书就绪；如果已知 DNS 尚未生效或仅预部署服务器，可以加上此参数跳过等待，避免拖长执行时间。若跳过等待，写完伪装站后要明确向用户汇报证书是否已就绪。
 - 脚本会安装软件包、改防火墙规则、启动服务，这些都在用户要求部署的范围内。除此之外
   不要改动机器上的其他配置。
-- 脚本结束时输出的 `vless://` 链接就是登录凭据：原样交给用户；不要写进仓库、记忆、
-  日志文件，也不要发给任何第三方服务。
+- 脚本 stdout 输出的 JSON 中包含 `vless://` 导入链接与密钥凭据：**不要把这段输出重定向写入任何文件、仓库、记忆或日志，也不要发给第三方服务**；只把 `links` 中的导入链接原样交给用户。
 
 ## 4. XHTTP / hybrid 方案：写伪装站
 
@@ -197,7 +197,9 @@ sudo bash ./install.sh --non-interactive --mode hybrid --up-domain <上行域名
 
 ### 验证
 
-每个域名都要检查（只有一个域名时，跳过下面“两者必须不同”那一行）。证书未就绪时，可以先带 `-k` 测试内容（`/usr/local/etc/xray/config.json` 权限为 `0640`，非 root 用户需要 `sudo` 读取）：
+每个域名都要检查（只有一个域名时，跳过下面“两者必须不同”那一行）。证书未就绪时，可以先带 `-k` 测试内容；
+`path` 可直接取第 3 节 JSON 返回的 `credentials.xhttp_path`（单独更换伪装站时，再通过 `sudo grep` 从
+`/usr/local/etc/xray/config.json` 读取）：
 
 ```bash
 d=<域名>
@@ -205,7 +207,8 @@ for p in / /<子页面1> /<子页面2>; do
   curl -s -o /dev/null -w "$p %{http_code} %{content_type}\n" --resolve "$d:443:127.0.0.1" "https://$d$p"
 done
 curl -s -o /dev/null -w '%{http_code}\n' --resolve "$d:443:127.0.0.1" "https://$d/no-such-page"   # 期望 404
-path=$(sudo grep -o '"path": *"[^"]*"' /usr/local/etc/xray/config.json | cut -d'"' -f4)
+# path 使用第 3 节 JSON 中的 credentials.xhttp_path；单独更换伪装站时可用下一行读取：
+# path=$(sudo grep -o '"path": *"[^"]*"' /usr/local/etc/xray/config.json | cut -d'"' -f4)
 grep -rlF "$path" /var/www/<上行域名> /var/www/<下行域名> && echo "泄露了 XHTTP 路径！"
 sha256sum /var/www/<上行域名>/index.html /var/www/<下行域名>/index.html                    # 两者必须不同
 ```
@@ -246,10 +249,10 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
 2. 让用户按清单逐项完成 Cloudflare 设置：Full (strict)、关闭 Always Use HTTPS、关闭
    Bot Fight Mode 或添加 WAF 跳过规则；启用 ECH 时，确认边缘证书中的 ECH 开关已打开。
    最后把经过 CDN 的域名切换为橙云。`--cdn up` 时下行域名必须保持灰云。
-3. 用户切换完成后，由 agent 验证：
-   - `getent ahosts <经过 CDN 的域名>` 应返回 Cloudflare 的 IP；
+3. 用户切换完成后，由 agent 验证（Alpine/musl 的 `getent` 可能不支持 `ahosts`，失败时退回 `getent hosts`）：
+   - `{ getent ahosts <经过 CDN 的域名> || getent hosts <经过 CDN 的域名>; }` 应返回 Cloudflare 的 IP；
    - `curl -sI https://<经过 CDN 的域名>/` 的响应头中应有 `cf-ray`；
-   - `--cdn up` 时，`getent ahosts <下行域名>` 仍应返回本机 IP。
+   - `--cdn up` 时，`{ getent ahosts <下行域名> || getent hosts <下行域名>; }` 仍应返回本机 IP。
 4. 让用户用 CDN 链接实际连接测试。连不上时，依次排查：
    - SSL 模式是否为 Flexible：如果是，会出现重定向循环；
    - Bot Fight Mode 或 WAF 是否拦截了 POST 请求：会返回 403 或质询页；

@@ -114,16 +114,16 @@ down.example.com.  AAAA  2001:db8::10
 ### 步骤
 
 1. **先把所有域名都设为灰云**并指向服务器，以便 Caddy 首次签发证书。
-2. 运行脚本。在交互菜单中选择 CDN 方式，或者直接加参数：
+2. 运行脚本。在交互菜单中选择 CDN 方式，或者直接加参数非交互运行：
 
    ```bash
    # 上行走 CDN、下行直连（默认启用 ECH、VLESS Encryption 和 Padding 混淆）
-   sudo bash install.sh --mode xhttp \
+   sudo bash install.sh --non-interactive --mode xhttp \
      --up-domain up.example.com --down-domain down.example.com \
      --cdn up [--cdn-address <优选IP或域名>] [--no-ech]
 
    # 全程走 CDN（默认启用 ECH、VLESS Encryption 和 Padding 混淆）
-   sudo bash install.sh --mode xhttp --cdn full --domain cdn.example.com \
+   sudo bash install.sh --non-interactive --mode xhttp --cdn full --domain cdn.example.com \
      [--cdn-address <优选IP或域名>] [--no-ech]
    ```
 
@@ -197,7 +197,7 @@ XHTTP 默认会在请求的 `Referer` 里附上 `?x_padding=XXXX…`、在服务
 - 服务端只有一个 `xhttp-in` 入站，所以**一次安装的所有链接会一起生效**；
 - `sessionIDPlacement` / `sessionIDKey` 使用新版字段名，需要较新的 Xray 内核（2026-07 及以上，
   v26.7+）。如果使用的旧客户端或第三方内核（如 mihomo）不支持、导致服务端报 `invalid padding`
-  （HTTP 400）或会话无法建立，可以加 `--xpadding-obfs off` 重新安装关闭它。
+  （HTTP 400）或会话无法建立，可以在交互模式的“高级选项”里关闭，或加 `--xpadding-obfs off` 重新安装关闭它。
 
 ## VLESS Encryption + Vision
 
@@ -214,8 +214,8 @@ Cloudflare 会终止外层 TLS。如果 VLESS 本身不加密（`decryption: non
 - 直连链接和 CDN 链接共用同一个入站，所以**一次安装的所有链接会一起启用**，链接里都带有
   `encryption=` 和 `flow=xtls-rprx-vision`；
 - 客户端需要较新的 Xray 内核。要兼容不支持的客户端，可以加 `--vless-enc off`；
-- 不经过 CDN 时默认不启用，因为 TLS 本来就在你自己的 Caddy 上终止。想要 Vision 的填充，也可以用
-  `--vless-enc on` 打开。
+- 不经过 CDN 时默认不启用，因为 TLS 本来就在你自己的 Caddy 上终止。想要 Vision 的填充，也可以在交互
+  模式的“高级选项”里打开，或用 `--vless-enc on` 指定。
 
 本仓库在本地验证过：启用后直连链接（`stream-up`）、上行 CDN 链接（`packet-up` + `downloadSettings`）和
 全程 CDN 链接（`packet-up`）都能正常上传和下载。
@@ -255,9 +255,10 @@ chmod -R u=rwX,go=rX /var/www/up.example.com /var/www/down.example.com
 这样做，非 Xray 内核的客户端也可能不认识这个值；**经过 Cloudflare CDN 时更不建议使用 `unsafe`**，
 容易触发 CDN 的异常客户端检测。
 
-ALPN 默认在上下行都使用 `h2`（HTTP/2 over TCP）。需要尝试 HTTP/3（QUIC over UDP 443）时，可以通过命令行参数指定：
+ALPN 默认在上下行都使用 `h2`（HTTP/2 over TCP）。需要尝试 HTTP/3（QUIC over UDP 443）时，可以在交互
+模式的“高级选项”中设置，也可以通过命令行参数指定：
 
 - `--alpn h3`：上下行同时改为 `h3`；
-- `--up-alpn h2|h3`、`--down-alpn h2|h3`：分别覆盖上行和下行的 ALPN（例如 `--cdn up --up-alpn h2 --down-alpn h3`）。`--cdn full` 不使用独立下行连接，传入 `--down-alpn` 会被忽略。
+- `--up-alpn h2|h3`、`--down-alpn h2|h3`：分别覆盖上行和下行的 ALPN（例如 `--cdn up --up-alpn h2 --down-alpn h3`）。`--cdn full` 不使用独立下行连接，传入 `--down-alpn` 会直接报错退出。
 
 使用 `h3` 时需要注意：服务端云安全组必须放行 **UDP 443**（Caddy 默认开启 HTTP/3，脚本也会检查并放行本机防火墙的 UDP 443）；Xray 走 `h3` 时 uTLS 指纹（`--fingerprint`）不生效；部分运营商或企业网络可能对 UDP / QUIC 限速或阻断。

@@ -53,15 +53,16 @@ Cloudflare 并启用 ECH；VLESS 层固定启用 VLESS Encryption 和 Vision。
 ## 安装
 
 ```bash
-sudo bash install.sh --mode hybrid \
+sudo bash install.sh --non-interactive --mode hybrid \
   --up-domain up.example.com --down-domain down.example.net \
   [--cdn-address <IPv4 优选 IP 或优选域名>] \
   [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
 ```
 
-交互模式下在方案菜单中选 3。
+交互模式下在方案菜单中选 3（可在“修改高级选项”中调整 ALPN、指纹和 ECH 配置）；也支持先加 `--check`
+做只读预检。
 
-- `--cdn`、`--no-ech`、`--vless-enc off` 和 `--xpadding-obfs off` 在这个方案里是固定的，传入会被忽略；
+- `--cdn`、`--no-ech`、`--vless-enc off` 和 `--xpadding-obfs off` 在这个方案里是固定的，传入会**直接报错退出**；
 - `--ech-config`、`--fingerprint`、`--alpn`、`--up-alpn` 和 `--down-alpn` 仍然可用（不建议传 `--fingerprint unsafe`）；上下行可分别选择 `h2` / `h3`（例如 `--up-alpn h3 --down-alpn h2`）；
 - `--cdn-address` 不能是 IPv6 地址。
 
