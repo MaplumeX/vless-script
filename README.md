@@ -80,23 +80,24 @@ sudo ./install.sh
 
 ## 非交互安装
 
-通过参数传入全部选择，适合脚本化部署：
+通过参数传入方案和域名即可直接运行，未指定的可选参数会自动采用默认值，不再弹出选择菜单。
+在自动化脚本或 AI agent 环境中，建议加上 `--non-interactive`，确保即使分配了伪终端也不会进入任何交互提示（缺参或已有配置且未加 `--force` 时直接报错退出）：
 
 ```bash
 URL=https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh
 
 # REALITY
-curl -fsSL "$URL" | sudo bash -s -- --mode reality --domain www.example.com
+curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode reality --domain www.example.com
 
 # XHTTP，上下行分离直连
-curl -fsSL "$URL" | sudo bash -s -- --mode xhttp \
+curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode xhttp \
   --up-domain up.example.com --down-domain down.example.com
 
 # XHTTP，全程经过 Cloudflare（默认启用 ECH、VLESS Encryption 和 Padding 混淆）
-curl -fsSL "$URL" | sudo bash -s -- --mode xhttp --cdn full --domain cdn.example.com
+curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode xhttp --cdn full --domain cdn.example.com
 
 # hybrid
-curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
+curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode hybrid \
   --up-domain up.example.com --down-domain down.example.net
 ```
 
@@ -123,6 +124,8 @@ curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
 | `--up-alpn` | XHTTP、hybrid | 仅设置上行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn` |
 | `--down-alpn` | XHTTP、hybrid | 仅设置下行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn`；`--cdn full` 时忽略 |
 | `-f, --force` | 全部 | 不询问，直接覆盖已有的 Xray / Caddy 配置 |
+| `--non-interactive` | 全部 | 禁止所有交互提示（适合脚本或 AI agent）；缺参或已有配置且未加 `--force` 时直接报错退出 |
+| `--skip-https-check` | XHTTP、hybrid | 跳过安装完成后等待 Caddy HTTPS 证书就绪的检查 |
 | `-h, --help` | — | 显示帮助 |
 
 补充说明：

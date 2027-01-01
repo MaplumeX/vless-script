@@ -48,6 +48,10 @@ vless_encryption="none"
 vless_flow=""
 public_ipv6=""
 force="false"
+non_interactive="false"
+skip_https_check="false"
+cli_configured="false"
+apt_updated="false"
 init_system=""
 installer_tmp=""
 config_tmp=""
@@ -129,10 +133,16 @@ usage() {
       --up-alpn        仅设置上行连接的 ALPN（h2 或 h3），覆盖 --alpn
       --down-alpn      仅设置下行连接的 ALPN（h2 或 h3），覆盖 --alpn；--cdn full 时忽略
   -f, --force          无交互覆盖已有 Xray / Caddy 配置
+      --non-interactive
+                       禁止所有交互提示（适合脚本或 AI agent）；未指定的可选参数采用默认值，
+                       缺少必填参数或已有配置且未指定 --force 时直接报错退出
+      --skip-https-check
+                       跳过安装完成后等待 Caddy HTTPS 证书就绪的检查（仅 xhttp / hybrid）
   -h, --help           显示帮助
 
 未指定 --mode 时：给出 --cdn、--up-domain 或 --down-domain 视为 xhttp，
-只给出 --domain 视为 reality，否则在终端中显示菜单供选择。hybrid 需要显式指定
+只给出 --domain 视为 reality，否则在终端中显示菜单供选择。通过命令行指定方案或域名参数时，
+未传的可选参数默认采用默认值，不再弹出选择菜单。hybrid 需要显式指定
 --mode hybrid 或在菜单中选择；它固定启用 VLESS Encryption、Vision、XHTTP Padding 混淆
 和 ECH，不接受 --cdn、--no-ech、--vless-enc off 和 --xpadding-obfs off。
 EOF
@@ -143,11 +153,13 @@ while (($# > 0)); do
     -m | --mode)
       (($# >= 2)) || die "$1 缺少参数"
       mode="$2"
+      cli_configured="true"
       shift 2
       ;;
     -d | --domain)
       (($# >= 2)) || die "$1 缺少参数"
       reality_domain="$2"
+      cli_configured="true"
       shift 2
       ;;
     -a | --address)
@@ -158,16 +170,19 @@ while (($# > 0)); do
     --up-domain)
       (($# >= 2)) || die "$1 缺少参数"
       up_domain="$2"
+      cli_configured="true"
       shift 2
       ;;
     --down-domain)
       (($# >= 2)) || die "$1 缺少参数"
       down_domain="$2"
+      cli_configured="true"
       shift 2
       ;;
     --cdn)
       (($# >= 2)) || die "$1 缺少参数"
       cdn_mode="${2,,}"
+      cli_configured="true"
       shift 2
       ;;
     --cdn-address)
@@ -223,6 +238,14 @@ while (($# > 0)); do
       force="true"
       shift
       ;;
+    --non-interactive)
+      non_interactive="true"
+      shift
+      ;;
+    --skip-https-check)
+      skip_https_check="true"
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -274,7 +297,21 @@ validate_fingerprint() {
 }
 
 has_tty() {
+  [[ "$non_interactive" != "true" ]] || return 1
   { : </dev/tty && : >/dev/tty; } 2>/dev/null
+}
+
+# 命令行已经指定方案/域名时，未传的可选参数直接走默认值，不再弹窗追问。
+can_prompt_optional() {
+  [[ "$cli_configured" != "true" ]] && has_tty
+}
+
+require_tty_or_die() {
+  local hint="$1"
+  if [[ "$non_interactive" == "true" ]]; then
+    die "非交互模式：${hint}"
+  fi
+  has_tty || die "无法读取交互输入；${hint}"
 }
 
 urlencode() {
@@ -325,7 +362,7 @@ select_mode() {
   elif [[ -n "$reality_domain" ]]; then
     mode="reality"
   else
-    has_tty || die "无法读取交互输入；请使用 --mode 指定安装方案。"
+    require_tty_or_die "请使用 --mode 指定安装方案。"
     cat >/dev/tty <<'EOF'
 
 请选择安装方案：
@@ -353,6 +390,8 @@ EOF
       warn "--cdn/--cdn-address/--ech/--no-ech/--ech-config/--vless-enc/--xpadding-obfs 仅用于 xhttp 方案，已忽略。"
     [[ -z "$alpn" && -z "$up_alpn" && -z "$down_alpn" ]] ||
       warn "--alpn/--up-alpn/--down-alpn 仅用于 xhttp / hybrid 方案，已忽略。"
+    [[ "$skip_https_check" != "true" ]] ||
+      warn "--skip-https-check 仅用于 xhttp / hybrid 方案，已忽略。"
     cdn_mode=""
     cdn_address=""
     ech=""
@@ -362,6 +401,7 @@ EOF
     alpn=""
     up_alpn=""
     down_alpn=""
+    skip_https_check="false"
   elif [[ "$mode" == "hybrid" ]]; then
     [[ -z "$reality_domain" ]] || warn "--domain 不用于 hybrid 方案，已忽略。"
     [[ -z "$server_address" ]] || warn "--address 仅用于 reality 方案，已忽略。"
@@ -391,7 +431,7 @@ EOF
 
 prompt_domain() {
   while [[ -z "$reality_domain" ]]; do
-    has_tty || die "无法读取交互输入；请使用 --domain 指定 REALITY 域名。"
+    require_tty_or_die "请使用 --domain 指定 REALITY 域名。"
     read -r -p "请输入 REALITY 伪装域名（例如 www.example.com）: " reality_domain </dev/tty
     reality_domain="${reality_domain%.}"
     if ! validate_domain "$reality_domain"; then
@@ -406,7 +446,7 @@ prompt_xhttp_domain() {
   local var_name="$1" prompt="$2" flag="$3" value="${!1}"
 
   while [[ -z "$value" ]]; do
-    has_tty || die "无法读取交互输入；请使用 ${flag} 指定域名。"
+    require_tty_or_die "请使用 ${flag} 指定域名。"
     read -r -p "$prompt" value </dev/tty
     value="${value%.}"
     if ! validate_domain "$value"; then
@@ -426,7 +466,7 @@ prompt_cdn_mode() {
       none | up | full) ;;
       *) die "未知 CDN 方式：${cdn_mode}（可选 none、up 或 full）" ;;
     esac
-  elif has_tty; then
+  elif can_prompt_optional; then
     cat >/dev/tty <<'MENU'
 
 请选择 CDN（Cloudflare）方式：
@@ -504,7 +544,7 @@ prompt_cdn_options() {
   [[ "$cdn_mode" != "none" ]] || return 0
   cdn_dom="$(cdn_domain)"
 
-  if [[ -z "$cdn_address" ]] && has_tty; then
+  if [[ -z "$cdn_address" ]] && can_prompt_optional; then
     read -r -p "CDN 链接使用的优选 IP 或域名（直接回车则使用 ${cdn_dom}）: " cdn_address </dev/tty
   fi
   cdn_address="${cdn_address%.}"
@@ -516,7 +556,7 @@ prompt_cdn_options() {
   fi
 
   if [[ -z "$ech" ]]; then
-    if has_tty; then
+    if can_prompt_optional; then
       cat >/dev/tty <<'MENU'
 
 CDN 链接是否启用 ECH？启用后握手中只能看到 cloudflare-ech.com，看不到你的域名，
@@ -569,7 +609,7 @@ prompt_vless_enc() {
     "")
       if [[ "$cdn_mode" == "none" ]]; then
         vless_enc="off"
-      elif has_tty; then
+      elif can_prompt_optional; then
         cat >/dev/tty <<'MENU'
 
 是否启用 VLESS Encryption + Vision？启用后 Cloudflare 看不到 UUID 和访问目标，
@@ -666,6 +706,26 @@ configure_alpn() {
   fi
 }
 
+apt_update() {
+  local force_update="${1:-false}"
+
+  if [[ "$apt_updated" == "true" && "$force_update" != "true" ]]; then
+    return 0
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get update </dev/null
+  apt_updated="true"
+}
+
+apt_install() {
+  DEBIAN_FRONTEND=noninteractive \
+    NEEDRESTART_MODE=l \
+    UCF_FORCE_CONFFOLD=1 \
+    apt-get install -y \
+    -o Dpkg::Options::=--force-confdef \
+    -o Dpkg::Options::=--force-confold \
+    "$@" </dev/null
+}
+
 install_dependencies() {
   if command -v curl >/dev/null 2>&1 &&
     command -v openssl >/dev/null 2>&1 &&
@@ -675,16 +735,16 @@ install_dependencies() {
 
   info "安装基础依赖……"
   if command -v apk >/dev/null 2>&1; then
-    apk add --no-cache bash curl openssl ca-certificates unzip
+    apk add --no-cache bash curl openssl ca-certificates unzip </dev/null
   elif command -v apt-get >/dev/null 2>&1; then
-    apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y curl openssl ca-certificates unzip
+    apt_update
+    apt_install curl openssl ca-certificates unzip
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y curl openssl ca-certificates unzip
+    dnf install -y curl openssl ca-certificates unzip </dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y curl openssl ca-certificates unzip
+    yum install -y curl openssl ca-certificates unzip </dev/null
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install curl openssl ca-certificates unzip
+    zypper --non-interactive install curl openssl ca-certificates unzip </dev/null
   else
     die "未找到受支持的包管理器，请先安装 bash、curl、openssl、unzip 和 ca-certificates。"
   fi
@@ -866,11 +926,11 @@ install_xray() {
   # BusyBox mktemp（Alpine）要求 XXXXXX 位于模板末尾。
   installer_tmp="$(mktemp /tmp/xray-install.XXXXXX)"
   info "下载并运行适用于 ${init_system} 的 XTLS 官方 Xray 安装脚本……"
-  curl -fL --retry 3 --connect-timeout 10 -o "$installer_tmp" "$installer_url"
+  curl -fL --retry 3 --connect-timeout 10 --max-time 120 -o "$installer_tmp" "$installer_url"
   if [[ "$init_system" == "systemd" ]]; then
-    bash "$installer_tmp" install
+    bash "$installer_tmp" install </dev/null
   else
-    ash "$installer_tmp"
+    ash "$installer_tmp" </dev/null
   fi
   [[ -x "$XRAY_BIN" ]] || die "Xray 安装失败：未找到 ${XRAY_BIN}。"
 }
@@ -883,26 +943,28 @@ install_caddy() {
 
   info "安装 Caddy……"
   if command -v apk >/dev/null 2>&1; then
-    apk add --no-cache caddy caddy-openrc
+    apk add --no-cache caddy caddy-openrc </dev/null
   elif command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y gnupg ca-certificates curl
-    curl -fsSL --retry 3 "$CADDY_APT_KEY_URL" | gpg --dearmor --yes -o "$CADDY_APT_KEYRING"
-    curl -fsSL --retry 3 -o /etc/apt/sources.list.d/caddy-stable.list "$CADDY_APT_LIST_URL"
+    apt_update
+    apt_install gnupg ca-certificates curl
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 "$CADDY_APT_KEY_URL" |
+      gpg --batch --yes --dearmor -o "$CADDY_APT_KEYRING"
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -o /etc/apt/sources.list.d/caddy-stable.list "$CADDY_APT_LIST_URL"
     chmod 0644 "$CADDY_APT_KEYRING" /etc/apt/sources.list.d/caddy-stable.list
-    apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+    apt_update true
+    apt_install caddy
   elif command -v dnf >/dev/null 2>&1; then
     if ! dnf copr --help >/dev/null 2>&1; then
-      dnf install -y 'dnf-command(copr)' || dnf install -y dnf5-plugins
+      dnf install -y 'dnf-command(copr)' </dev/null || dnf install -y dnf5-plugins </dev/null
     fi
-    dnf copr enable -y @caddy/caddy
-    dnf install -y caddy
+    dnf copr enable -y @caddy/caddy </dev/null
+    dnf install -y caddy </dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y yum-plugin-copr
-    yum copr enable -y @caddy/caddy
-    yum install -y caddy
+    yum install -y yum-plugin-copr </dev/null
+    yum copr enable -y @caddy/caddy </dev/null
+    yum install -y caddy </dev/null
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install caddy
+    zypper --non-interactive install caddy </dev/null
   else
     die "未找到受支持的包管理器，请先手动安装 Caddy。"
   fi
@@ -978,8 +1040,8 @@ patch_caddy_unit() {
 download_geodata() {
   asset_tmp_dir="$(mktemp -d /tmp/xray-geodata.XXXXXX)"
   info "下载 Loyalsoldier 路由数据……"
-  curl -fL --retry 3 --connect-timeout 10 -o "${asset_tmp_dir}/geoip.dat" "$GEOIP_URL"
-  curl -fL --retry 3 --connect-timeout 10 -o "${asset_tmp_dir}/geosite.dat" "$GEOSITE_URL"
+  curl -fL --retry 3 --connect-timeout 10 --max-time 300 -o "${asset_tmp_dir}/geoip.dat" "$GEOIP_URL"
+  curl -fL --retry 3 --connect-timeout 10 --max-time 300 -o "${asset_tmp_dir}/geosite.dat" "$GEOSITE_URL"
   [[ -s "${asset_tmp_dir}/geoip.dat" && -s "${asset_tmp_dir}/geosite.dat" ]] ||
     die "路由数据下载不完整。"
 
@@ -1400,29 +1462,50 @@ start_service() {
 
 # 首次申请证书可能需要数十秒，这里只提醒、不中断。
 # 伪装站点可能还是空目录（返回 404），所以只要求 TLS 握手成功并拿到 HTTP 响应。
+# 所有域名合并在同一个 90 秒窗口内轮询，避免双域名 DNS 未就绪时累计阻塞数分钟。
 verify_https() {
-  local domain i ok code
+  local domain code deadline last_progress
+  local -a pending=("${site_domains[@]}") next_pending=()
 
-  for domain in "${site_domains[@]}"; do
-    ok="false"
-    info "等待 ${domain} 的证书就绪……"
-    for ((i = 0; i < 18; i++)); do
-      code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
-        --resolve "${domain}:${PORT}:127.0.0.1" "https://${domain}/" 2>/dev/null || true)"
-      if [[ -n "$code" && "$code" != "000" ]]; then
-        ok="true"
+  if [[ "$skip_https_check" == "true" ]]; then
+    info "已跳过 HTTPS 证书就绪等待（--skip-https-check）。"
+  else
+    info "等待证书就绪（最多 90 秒）：${pending[*]}……"
+    deadline=$((SECONDS + 90))
+    last_progress="$SECONDS"
+
+    while ((${#pending[@]} > 0)); do
+      next_pending=()
+      for domain in "${pending[@]}"; do
+        code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
+          --resolve "${domain}:${PORT}:127.0.0.1" "https://${domain}/" 2>/dev/null || true)"
+        if [[ -n "$code" && "$code" != "000" ]]; then
+          info "${domain} 的 HTTPS 已可用。"
+        else
+          next_pending+=("$domain")
+        fi
+      done
+      if ((${#next_pending[@]} == 0)); then
+        pending=()
         break
+      fi
+      pending=("${next_pending[@]}")
+      ((SECONDS >= deadline)) && break
+      if ((SECONDS - last_progress >= 20)); then
+        info "仍在等待证书就绪（剩余约 $((deadline - SECONDS)) 秒）：${pending[*]}……"
+        last_progress="$SECONDS"
       fi
       sleep 5
     done
-    if [[ "$ok" == "true" ]]; then
-      info "${domain} 的 HTTPS 已可用。"
-    elif [[ "$init_system" == "systemd" ]]; then
-      warn "${domain} 的 HTTPS 暂不可用；请检查 DNS 解析、80/443 入站，并查看 journalctl -u caddy -n 50。"
-    else
-      warn "${domain} 的 HTTPS 暂不可用；请检查 DNS 解析、80/443 入站，并运行 rc-service caddy status 排查。"
-    fi
-  done
+
+    for domain in "${pending[@]}"; do
+      if [[ "$init_system" == "systemd" ]]; then
+        warn "${domain} 的 HTTPS 暂不可用；请检查 DNS 解析、80/443 入站，并查看 journalctl -u caddy -n 50。"
+      else
+        warn "${domain} 的 HTTPS 暂不可用；请检查 DNS 解析、80/443 入站，并运行 rc-service caddy status 排查。"
+      fi
+    done
+  fi
 
   if uses_h3 && command -v ss >/dev/null 2>&1; then
     if ss -H -lunp "sport = :${PORT}" 2>/dev/null | grep -q '"caddy"'; then

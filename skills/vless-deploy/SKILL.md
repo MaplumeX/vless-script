@@ -19,21 +19,22 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 ## 0. 先弄清楚在哪台机器上执行
 
-- agent 就运行在目标服务器上：直接 `sudo bash ./install.sh …`。
-- agent 在本地、服务器通过 SSH 访问：把本仓库的脚本通过标准输入传过去，保证执行的
-  是当前检出的版本，而不是 GitHub 上的版本：
+- agent 就运行在目标服务器上：直接 `sudo bash ./install.sh --non-interactive …`。
+- agent 在本地、服务器通过 SSH 访问：始终加 `-o BatchMode=yes` 避免 SSH 卡在首次连接的主机指纹确认或密码提示；把本仓库的脚本通过标准输入传过去，保证执行的是当前检出的版本，而不是 GitHub 上的版本：
 
   ```bash
-  ssh <host> 'sudo bash -s -- --mode xhttp --up-domain … --down-domain …' < install.sh
+  ssh -o BatchMode=yes <host> 'sudo bash -s -- --non-interactive --mode xhttp --up-domain … --down-domain …' < install.sh
   ```
 
-  后续的检查和写伪装站文件同样通过 `ssh <host> '…'` 执行。
+  后续的检查和写伪装站文件同样通过 `ssh -o BatchMode=yes <host> '…'` 执行。
+  如果首次连接主机导致 `BatchMode=yes` 因未信任主机指纹而报错，先向用户确认服务器指纹或让用户自行将其加入 `~/.ssh/known_hosts`，不要盲目跳过校验。
 - 手边没有本仓库的检出（例如只拿到了这份说明）：先下载脚本并通读一遍，确认内容后再执行：
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh -o install.sh
   ```
 
+- 确认非交互提权可用：通过标准输入管道执行 `sudo bash -s` 时无法交互输入密码。如果登录用户不是 `root`（`id -u` 不为 0），先检查 `sudo -n true`；失败时说明远端 `sudo` 需要密码，直接告知用户（让用户改用 root、配置免密 sudo 或由用户自己执行命令），不要硬跑导致卡死。
 - 不知道目标主机时询问用户；不要猜测，也不要在本地开发机上执行安装。
 
 ## 1. 确定方案和参数
@@ -91,11 +92,12 @@ XHTTP 和 hybrid 方案的 ALPN 默认在上下行都为 `h2`（TCP + TLS），�
 
 ## 2. 部署前检查（只读）
 
-在目标机上执行，把发现的问题告诉用户，再决定是否继续：
+在目标机上执行，把发现的问题告诉用户，再决定是否继续（非 root 用户需要 `sudo` 才能看到 `ss -p` 的进程名）：
 
 ```bash
+id -u; [ "$(id -u)" -eq 0 ] || sudo -n true    # 确认是 root 或具备免密 sudo
 cat /etc/os-release; ps -p 1 -o comm=          # 发行版与 systemd/OpenRC
-ss -ltnp 'sport = :443'; ss -ltnp 'sport = :80' # 端口占用
+sudo ss -ltnp 'sport = :443'; sudo ss -ltnp 'sport = :80' # 端口占用
 ls /usr/local/etc/xray/*.json 2>/dev/null       # 已有 Xray 配置
 head -n 1 /etc/caddy/Caddyfile 2>/dev/null      # 已有 Caddy 配置及是否由本脚本生成
 ```
@@ -108,7 +110,7 @@ head -n 1 /etc/caddy/Caddyfile 2>/dev/null      # 已有 Caddy 配置及是否�
 - XHTTP：
   - 用 `getent ahosts <域名>` 对比 `curl -4s https://api.ipify.org` 的结果，确认两个
     域名都已解析到本机（经过 CDN 时可以例外，但要提醒用户证书申请可能失败）；
-  - TCP 80 不能被 Caddy 以外的程序占用；使用 `h3` 时用 `ss -lunp 'sport = :443'` 确认 UDP 443 未被其他程序占用；
+  - TCP 80 不能被 Caddy 以外的程序占用；使用 `h3` 时用 `sudo ss -lunp 'sport = :443'` 确认 UDP 443 未被其他程序占用；
   - 提醒用户在云安全组中放行 TCP 80、TCP 443（使用 `h3` 时还要放行 UDP 443）。
 - hybrid：除 XHTTP 的检查外，
   - `curl -6s https://api64.ipify.org` 必须返回本机公网 IPv6，否则脚本会退出；
@@ -121,19 +123,20 @@ head -n 1 /etc/caddy/Caddyfile 2>/dev/null      # 已有 Caddy 配置及是否�
 
 ## 3. 执行脚本
 
-agent 没有交互终端，必须通过参数把选择全部传进去，否则脚本会报"无法读取交互输入"并退出：
+agent 执行时**必须始终加上 `--non-interactive`**，并通过参数传入所需选项。即使工具分配了 PTY（存在 `/dev/tty`），`--non-interactive` 也会彻底禁止交互提示：未传的可选参数采用默认值，缺少必填参数或遇到已有配置且未加 `--force` 时立即报错退出，不会卡死等待输入：
 
 ```bash
-sudo bash ./install.sh --mode reality --domain <目标域名> [--address <地址>]
-sudo bash ./install.sh --mode xhttp --up-domain <上行域名> --down-domain <下行域名> \
+sudo bash ./install.sh --non-interactive --mode reality --domain <目标域名> [--address <地址>]
+sudo bash ./install.sh --non-interactive --mode xhttp --up-domain <上行域名> --down-domain <下行域名> \
   [--cdn up [--cdn-address <优选地址>] [--no-ech]] [--vless-enc on|off] [--xpadding-obfs on|off] \
-  [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
-sudo bash ./install.sh --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] \
-  [--vless-enc on|off] [--xpadding-obfs on|off] [--alpn h2|h3] [--up-alpn h2|h3]
-sudo bash ./install.sh --mode hybrid --up-domain <上行域名> --down-domain <下行域名> \
-  [--cdn-address <IPv4 优选地址>] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
+  [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3] [--skip-https-check]
+sudo bash ./install.sh --non-interactive --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] \
+  [--vless-enc on|off] [--xpadding-obfs on|off] [--alpn h2|h3] [--up-alpn h2|h3] [--skip-https-check]
+sudo bash ./install.sh --non-interactive --mode hybrid --up-domain <上行域名> --down-domain <下行域名> \
+  [--cdn-address <IPv4 优选地址>] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3] [--skip-https-check]
 ```
 
+- `--skip-https-check`：XHTTP / hybrid 安装完成后默认会合并等待最多 90 秒确认所有域名的 HTTPS 证书就绪；如果已知 DNS 尚未生效或仅预部署服务器，可以加上此参数跳过等待，避免拖长执行时间。
 - `--force` 会直接覆盖现有的 Xray 配置，以及不是本脚本生成的 Caddyfile，不保留备份；
   旧的导入链接也会随之失效。只有用户明确同意覆盖后才能加。没加 `--force` 时脚本报
   "已存在 … 配置"，就把这一情况告诉用户并询问，不要自行重试加上 `--force`。
@@ -189,12 +192,12 @@ sudo bash ./install.sh --mode hybrid --up-domain <上行域名> --down-domain <�
   - XHTTP 路径或指向它的链接（路径在 `/usr/local/etc/xray/config.json` 的
     `xhttpSettings.path`）；
   - lorem ipsum、"建设中"之类的占位文本。
-- **权限**：脚本设置了 `umask 077`，agent 在 root shell 里写文件时也要注意权限。
-  写完后执行 `chmod -R u=rwX,go=rX /var/www/<域名>`，保证 Caddy 用户能读到。
+- **权限**：脚本设置了 `umask 077`，agent 用 `root` / `sudo` 写文件时也要注意权限。
+  写完后执行 `sudo chmod -R u=rwX,go=rX /var/www/<域名>`，保证 Caddy 用户能读到。
 
 ### 验证
 
-每个域名都要检查（只有一个域名时，跳过下面“两者必须不同”那一行）。证书未就绪时，可以先带 `-k` 测试内容：
+每个域名都要检查（只有一个域名时，跳过下面“两者必须不同”那一行）。证书未就绪时，可以先带 `-k` 测试内容（`/usr/local/etc/xray/config.json` 权限为 `0640`，非 root 用户需要 `sudo` 读取）：
 
 ```bash
 d=<域名>
@@ -202,7 +205,7 @@ for p in / /<子页面1> /<子页面2>; do
   curl -s -o /dev/null -w "$p %{http_code} %{content_type}\n" --resolve "$d:443:127.0.0.1" "https://$d$p"
 done
 curl -s -o /dev/null -w '%{http_code}\n' --resolve "$d:443:127.0.0.1" "https://$d/no-such-page"   # 期望 404
-path=$(grep -o '"path": *"[^"]*"' /usr/local/etc/xray/config.json | cut -d'"' -f4)
+path=$(sudo grep -o '"path": *"[^"]*"' /usr/local/etc/xray/config.json | cut -d'"' -f4)
 grep -rlF "$path" /var/www/<上行域名> /var/www/<下行域名> && echo "泄露了 XHTTP 路径！"
 sha256sum /var/www/<上行域名>/index.html /var/www/<下行域名>/index.html                    # 两者必须不同
 ```
