@@ -2,67 +2,39 @@
 
 返回 [README](../README.md)。
 
-## 生成的文件
+## 文件位置
 
-| 用途 | 位置 | 方案 |
+| 用途 | 路径 | 适用方案 |
 | --- | --- | --- |
 | Xray 程序 | `/usr/local/bin/xray` | 全部 |
 | Xray 配置 | `/usr/local/etc/xray/config.json` | 全部 |
 | GeoIP / GeoSite | `/usr/local/share/xray/geoip.dat`、`geosite.dat` | 全部 |
-| Xray 服务 | `xray.service`（systemd）/ `/etc/init.d/xray`（OpenRC） | 全部 |
 | Caddy 配置 | `/etc/caddy/Caddyfile` | XHTTP、hybrid |
-| Caddy 服务 | `caddy.service`（systemd，移除硬依赖时会生成 `/etc/systemd/system/caddy.service`）/ `/etc/init.d/caddy`（OpenRC） | XHTTP、hybrid |
-| 伪装站点 | `/var/www/<上行域名>/`、`/var/www/<下行域名>/`（全程 CDN 时只有一个） | XHTTP、hybrid |
+| 伪装站点目录 | `/var/www/<域名>/` | XHTTP、hybrid |
+| 服务单元 | systemd：`xray.service`、`caddy.service`；OpenRC：`/etc/init.d/xray`、`/etc/init.d/caddy` | 对应方案 |
 
-重新安装时的处理：
+> 重装时不保留旧配置备份；OpenRC 下会先清理旧的多文件 JSON 目录再写入单个 `config.json`。已有伪装站目录里的文件不会被改动。
 
-- **Xray 配置**：systemd 环境直接覆盖 `config.json`。OpenRC 的官方安装器使用多文件配置目录，为避免
-  旧配置与新配置合并冲突，脚本会先删除目录中的旧 JSON 配置，再写入单个 `config.json`。两种情况都不
-  保留备份；
-- **Caddyfile**：首行带有 `# Managed by vless-reality install.sh` 标记时直接覆盖；没有标记时，交互模式
-  会在总览确认前提醒，非交互模式需要加 `--force` 或 `--force-caddy`（如果仅需覆盖已有 Xray 配置并保护
-  非托管的 Caddyfile，可使用 `--force-xray`）；
-- **伪装站点目录**：已存在时不改动其中的内容。
+## 常用服务与校验命令
 
-## 路由规则
-
-1. REALITY 回落流量只允许访问所配置的目标域名，其余回落流量阻断（仅 REALITY 方案）；
-2. `geosite:google` 和 `geosite:google-cn` 直连；
-3. `geosite:cn` 和 `geoip:cn` 阻断；
-4. 其他流量直连。
-
-这意味着节点无法访问大多数中国大陆的域名和 IP。不需要这一限制时，请修改 `config.json` 中的
-`routing.rules`，校验后重启 Xray。
-
-GeoIP 和 GeoSite 数据来自 Loyalsoldier/v2ray-rules-dat，每周一 04:30 由 Xray 自动更新。
-
-## 常用命令
-
-systemd：
+**systemd：**
 
 ```bash
-systemctl status xray --no-pager
+systemctl status xray caddy --no-pager
 systemctl restart xray
 journalctl -u xray -n 100 --no-pager
-journalctl -u xray -f
+journalctl -u caddy -n 100 --no-pager
 ```
 
-OpenRC / Alpine：
+**OpenRC（Alpine）：**
 
 ```bash
 rc-service xray status
 rc-service xray restart
-rc-update add xray default
+rc-service caddy status
 ```
 
-XHTTP 和 hybrid 方案中的 Caddy：
-
-```bash
-systemctl status caddy --no-pager      # OpenRC：rc-service caddy status
-journalctl -u caddy -n 100 --no-pager
-```
-
-校验配置、查看版本：
+**配置语法校验与版本查看：**
 
 ```bash
 /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
@@ -70,72 +42,90 @@ caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 /usr/local/bin/xray version
 ```
 
-## 常见问题
+## 默认路由规则
 
-### 端口已被占用
+脚本生成的路由顺序如下（Geo 数据来自 Loyalsoldier，每周一 04:30 自动更新）：
 
-脚本会在安装前停止，并显示监听该端口的程序。可以进一步检查：
+1. REALITY 回落流量仅放行目标域名，其余回落阻断（仅 REALITY）；
+2. `geosite:google`、`geosite:google-cn` 直连；
+3. `geosite:cn`、`geoip:cn` **阻断**（默认不代理中国大陆站点和 IP）；
+4. 其余流量直连。
+
+如果希望放开大陆流量，编辑 `/usr/local/etc/xray/config.json` 删掉对应规则，跑完 `xray run -test` 后重启 Xray 即可。
+
+---
+
+## 常见问题排查
+
+### 1. 端口被占用，脚本拒绝继续
+
+查看谁占着 80 或 443：
 
 ```bash
 ss -lntp 'sport = :443'
-ss -lunp 'sport = :443'   # 使用 ALPN h3 时检查 UDP 443
 ss -lntp 'sport = :80'
+ss -lunp 'sport = :443'   # 使用 HTTP/3（h3）时查 UDP 443
 ```
 
-停止或调整占用端口的服务后，再重新运行脚本。从 XHTTP / hybrid 切回 REALITY 时，443 被 Caddy 占用，
-需要先停用 Caddy，见 README 的“重新安装与切换方案”。
+如果是从 XHTTP / hybrid 切回 REALITY，443 被 Caddy 占着，先停用 Caddy 再重跑脚本：
 
-### 服务正常运行，但客户端连不上
+```bash
+systemctl disable --now caddy                          # systemd
+rc-service caddy stop && rc-update del caddy default   # OpenRC
+```
 
-通用检查：
+### 2. 服务正常，但客户端连不上
 
-1. 云厂商安全组是否放行了所需端口（hybrid 还要检查 IPv6 规则）；
-2. UFW、firewalld、nftables 或 iptables 是否放行了所需端口；
-3. 客户端中的参数是否与脚本输出完全一致，最好直接导入链接。
+先查三件通用项：
 
-REALITY：
+1. 云厂商安全组是否放行了所需端口（hybrid 要分别看 IPv4 和 IPv6 规则；`h3` 还要看 UDP 443）；
+2. 本机防火墙（UFW / firewalld / nftables / iptables）是否放行；
+3. 直接导入脚本输出的完整 `vless://` 链接，不要手抄参数。
 
-- 客户端是否支持 REALITY 和 XTLS Vision；
-- 服务器能否访问目标域名的 TCP 443，可以用 `xray tls ping <目标域名>:443` 检查。
+再按方案排查：
 
-XHTTP：
+- **REALITY**：
+  - 客户端需支持 REALITY + Vision；
+  - 在服务器上跑 `xray tls ping <目标域名>:443`，确认能正常连到目标站。
+- **XHTTP**：
+  - **HTTPS 证书没签下来**：九成是 DNS 没生效、80/443 入站被拦，或装之前就开了 Cloudflare 橙云。
+  - **Xray 日志报 `invalid padding`（HTTP 400）或连不上**：客户端内核太老（不支持 2026-07+ 的新混淆字段或 VLESS Encryption），重跑脚本并在高级选项里关闭混淆/加密（或传 `--xpadding-obfs off` / `--vless-enc off`）。
+  - **用 mihomo 手动配置**：别忘了把 `client-fingerprint` 设为和链接里 `fp` 一致的值（默认 `chrome`），mihomo 留空会退回原生 Go TLS。
+  - **用了 `h3`**：确认云安全组和防火墙放行了 UDP 443、`ss -lunp 'sport = :443'` 能看到 Caddy，且本地网络没拦截 UDP/QUIC。
+- **经过 Cloudflare CDN**：
+  - 死循环重定向 → Cloudflare SSL 模式被设成了 Flexible，改成 **Full (strict)**；
+  - 返回 403 或质询页 → 关闭 **Bot Fight Mode** 或给 XHTTP 路径加 WAF 跳过规则；
+  - 开着 ECH 连不上 → 确认域名已切橙云、Cloudflare ECH 开关打开、客户端支持 ECH 且能访问 `dns.alidns.com`。删掉链接里的 `ech` 参数可快速二分定位；
+  - 开了 `h3` 连不上 → 确认 Cloudflare 的 **HTTP/3 (with QUIC)** 打开，且优选 IP 支持 UDP 443；
+  - 手动把模式改成 `stream-up` / `stream-one` 后连不上 → 在 Cloudflare 打开 **gRPC** 开关。
+- **hybrid**：
+  - 用 `curl -6 https://api64.ipify.org` 确认客户端网络确实有 IPv6，且同时有 IPv4；
+  - 确认上行域名只有 `AAAA` 记录且保持灰云；
+  - 如果**测试链接能通、主链接不通**，问题一定在 Cloudflare 这一段（按上面的 Cloudflare 清单逐项核对）。
 
-- 证书没签下来，通常是 DNS 没生效，或 80 / 443 入站没放行；
-- 客户端是否支持 XHTTP、混淆字段（`xPaddingObfsMode`、`sessionIDPlacement`、`seqPlacement`）和
-  `extra.downloadSettings`；若服务端 Xray 日志出现 `invalid padding`（HTTP 400）或会话无法建立，
-  通常是客户端内核过老（需 2026-07+ Xray 内核），或手动配置时漏掉了 `extra` /
-  `downloadSettings.xhttpSettings` 中的混淆字段；旧客户端可以用 `--xpadding-obfs off` 重装；在
-  mihomo 中手动配置时，还需要设置 `client-fingerprint` 与链接里的 `fp` 一致；
-- 链接里有 `encryption=mlkem768…` 时，客户端内核是否足够新。旧客户端可以用 `--vless-enc off` 重装；
-- 启用了 `alpn=h3` 时，确认云安全组和本机防火墙已放行 **UDP 443**、Caddy 正在监听 UDP 443（`ss -lunp 'sport = :443'`），且客户端所在网络没有阻断或严重限速 UDP/QUIC。
+### 3. 服务器重启后 Caddy 没启动（`Dependency failed`）
 
-经过 Cloudflare 时：
+官方 Caddy 的 systemd 单元默认带硬依赖 `Requires=network-online.target`。部分 VPS 重启时该目标会超时失败，
+导致 `caddy.service` 直接被跳过启动且没有自身日志。
 
-- SSL 模式是 Flexible 会导致重定向循环，应改为 Full (strict)；
-- Bot Fight Mode 或 WAF 拦截 POST 请求时，会返回 403 或质询页；
-- 经过 CDN 时默认启用 ECH：确认客户端支持 ECH、能访问 DoH 地址（默认 `dns.alidns.com`），并且
-  Cloudflare 的 ECH 开关已打开。可以删掉链接里的 `ech` 参数对比测试，或用 `--no-ech` 重装；
-- 经过 CDN 的连接启用了 `h3` 时，确认 Cloudflare 的 **HTTP/3 (with QUIC)** 开关已打开，且使用的优选 IP 支持 UDP 443；
-- 把模式改成 `stream-up` 或 `stream-one` 后，需要打开 Cloudflare 的 gRPC 开关。
+新版脚本已自动覆写 `/etc/systemd/system/caddy.service` 移除该硬依赖。老版本装过的机器重跑一次脚本即可，
+也可以用下面命令确认状态：
 
-hybrid：
+```bash
+systemctl cat caddy.service
+systemctl list-units --failed --no-pager
+```
 
-- 客户端网络是否同时有 IPv4 和 IPv6；
-- 上行域名是否只有 AAAA、仍是灰云；
-- 测试链接能用、主链接不能用时，问题在 Cloudflare 这一段（橙云、SSL 模式、WAF、ECH 开关）。
+### 4. Xray 日志刷屏 `X-Forwarded-For` 警告
 
-### Xray 日志里刷屏 `X-Forwarded-For` 警告
+如果日志不断打印：
 
 ```text
 [Warning] common/protocol/http: received "X-Forwarded-For" from 127.0.0.1:... but "sockopt.trustedXForwardedFor" is not configured
 ```
 
-XHTTP 和 hybrid 方案中，Caddy 转发每个请求时都会带上 `X-Forwarded-For`。较新的 Xray 在入站没有配置
-`sockopt.trustedXForwardedFor` 时，每个请求都会打一条这样的警告。功能不受影响，只是日志里所有来源
-都显示为 `127.0.0.1`。
-
-现在的脚本已经在 XHTTP 入站上配置了它，重新运行脚本即可。不想重装时，可以手动在 `config.json` 中
-`xhttp-in` 入站的 `streamSettings` 里加上下面这段，校验后重启 Xray：
+这不影响连通性，只是旧版配置里没配信任 XFF。重跑新版脚本会自动修好；也可以手动在 `config.json` 的
+`xhttp-in` → `streamSettings` 中加上并重启 Xray：
 
 ```json
 "sockopt": {
@@ -143,30 +133,10 @@ XHTTP 和 hybrid 方案中，Caddy 转发每个请求时都会带上 `X-Forwarde
 }
 ```
 
-Caddy 转发时总会加上 `X-Forwarded-Proto`，并用自己看到的来源覆盖客户端发来的 `X-Forwarded-*`；Xray 又
-只监听本机，请求必经 Caddy，所以这样信任 XFF 是安全的。
+### 5. REALITY 自动探测的公网 IP 不对
 
-### 重启后 Caddy 未启动（`Dependency failed`）
-
-官方 Caddy 的 systemd 单元默认带有硬依赖 `Requires=network-online.target`。部分 VPS 镜像将
-`network-online.target` 的超时设得很短，或禁用了 `*-wait-online.service`，装机当下服务能正常
-启动，但机器重启后会因为 `network-online.target` 失败导致 `caddy.service` 被直接放弃启动
-（`Result=dependency`），且 Caddy 自身不会留下日志。
-
-现在的脚本在 systemd 环境下会自动覆写 `/etc/systemd/system/caddy.service`，移除对
-`network-online.target` 的依赖（仅保留 `After=network.target`）。旧版本安装的节点可以重新运行
-脚本，或检查当前生效的 unit 与失败单元：
+NAT 或多出口服务器请用 `--address` 显式指定客户端应连的地址或域名，例如：
 
 ```bash
-systemctl cat caddy.service
-systemctl list-units --failed --no-pager
-```
-
-### 自动探测到的公网地址不正确
-
-NAT、多出口或代理环境可能影响自动探测。REALITY 方案重新运行时用 `--address` 指定客户端实际应该
-连接的 IP 或域名：
-
-```bash
-sudo bash install.sh --non-interactive --mode reality --domain www.example.com --address node.example.net --force
+sudo bash install.sh --mode reality --domain www.example.com --address node.example.net
 ```

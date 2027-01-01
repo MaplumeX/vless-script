@@ -1,106 +1,98 @@
 # hybrid 方案
 
-VLESS Encryption + Vision + XHTTP。服务端结构和 [XHTTP 方案](xhttp.md) 相同：Caddy 终止 TLS，Xray 只监听
-`127.0.0.1:30001`。不同的是上下行走完全不同的路径：上行经 IPv6 直连本机，下行经 IPv4 走
-Cloudflare 并启用 ECH；VLESS 层固定启用 VLESS Encryption 和 Vision。
+**VLESS Encryption + Vision + XHTTP**。服务端结构与 [XHTTP 方案](xhttp.md) 相同（Caddy 前置终止 TLS，
+Xray 仅监听本机 `127.0.0.1:30001`），但把上行和下行彻底拆到两条互不相干的通道上：
+
+```mermaid
+flowchart LR
+    subgraph UP["上行数据（小流量 · IPv6 直连）"]
+        direction LR
+        C1["客户端（IPv6）"] -->|"上行域名"| D1["本机 Caddy"] -->|"h2c"| X1["本机 Xray"]
+    end
+
+    subgraph DOWN["下行数据（大流量 · IPv4 + ECH）"]
+        direction RL
+        X2["本机 Xray"] -->|"h2c"| D2["本机 Caddy"] -->|"IPv4"| CF["Cloudflare CDN"] -->|"IPv4 + ECH · 下行域名"| C2["客户端（IPv4）"]
+    end
+```
+
+> 整个会话在客户端与本机 Xray 之间启用 VLESS Encryption + Vision 端到端加密。
 
 返回 [README](../README.md)。
 
-## 结构
+## 为什么用它，代价是什么？
 
-| | 上行 | 下行 |
-| --- | --- | --- |
-| 域名 | 上行域名，灰云，**只配 AAAA** | 下行域名，橙云，**只配 A** |
-| 路径 | 客户端 →（IPv6）→ 本机 Caddy | 客户端 →（IPv4）→ Cloudflare →（IPv4 回源）→ 本机 Caddy |
-| 安全层 | TLS（Caddy 签发的证书） | TLS（Cloudflare 终止）+ ECH |
-| XHTTP | `stream-up` + 混淆（`tokenish` Padding + Session ID / Seq 走随机自定义请求头） | 下行 GET 流（`extra.downloadSettings`，同步混淆） |
-| VLESS 层 | VLESS Encryption（`mlkem768x25519plus`，X25519 认证，`xorpub`）+ Vision，作用于整个会话 | 同左 |
+**优势：**
 
-前端、回源和伪装站点与 XHTTP 方案相同。
+- **上下行极难关联**：两条连接的目标（本机 vs Cloudflare）、IP 协议栈（IPv6 vs IPv4）和外部可见 SNI
+  （上行域名 vs `cloudflare-ech.com`）全不相同；
+- **Cloudflare 看不见敏感信息**：请求头（UUID、访问目标）只在直连上行里发送，经过 Cloudflare 的下行流也由
+  VLESS Encryption 端到端加密；
+- **抗 TLS-in-TLS 特征**：全程搭配 Vision 填充内层握手长度。
 
-## 效果与代价
+**代价：**
 
-效果：
+- 大流量的下行全部走 Cloudflare 免费套餐，晚高峰可能较慢，长期大流量有服务条款与风控风险；
+- 上行直连本机 IPv6，本机 IPv6 不通时节点不可用；
+- 对网络和客户端要求最高（必须同时有 IPv4 + IPv6，且需最新 Xray 内核）。
 
-- 两条连接的目标（本机对 Cloudflare）、IP 协议（IPv6 对 IPv4）和外部可见的 SNI（上行域名对
-  `cloudflare-ech.com`）都不同，很难被关联起来；
-- 请求中的 VLESS 头部（UUID、目标地址）只出现在直连的上行里，Cloudflare 看不到；经过 Cloudflare 的
-  下行数据也由 VLESS Encryption 加密；
-- Vision 填充内层 TLS 握手的长度，减轻 TLS in TLS 特征。在 XHTTP 上，Vision 必须和 VLESS Encryption
-  搭配使用。
+---
 
-代价：
+## 部署步骤
 
-- 大流量的下行全部经过 Cloudflare 免费套餐，国内晚高峰可能较慢，长期大流量使用也可能违反其服务条款；
-- 上行直连本机 IPv6，IP 被封时节点不可用；
-- 对客户端的要求最高，见下文 [客户端要求](#客户端要求)。
+### 1. 准备域名、IPv6 与 DNS
 
-## 准备
-
-1. **两个不同的域名**。建议使用不同的主域名，例如 `a.example.com` 和 `b.example.net`，让外人从证书和
-   DNS 上看不出两者有关系。下行域名需要托管在 Cloudflare。
-2. **公网 IPv6**。服务器要有公网 IPv6，并且云安全组对 **IPv4 和 IPv6** 都放行 TCP 80、443（使用 `h3` 时还需放行对应协议栈的 UDP 443）。脚本检测
-   不到本机公网 IPv6 时会直接退出。
-3. **DNS**，先全部设为灰云：
-   - 上行域名**只配 AAAA**，指向本机 IPv6；
-   - 下行域名**只配 A**，指向本机 IPv4。
+1. **两个不同的域名**（建议用不同的主域名，如 `a.example.com` 和 `b.example.net`，让证书和 DNS 上看不出关联），其中下行域名托管在 Cloudflare。
+2. **服务器公网 IPv6 与防火墙**：服务器必须有公网 IPv6（脚本探测不到会直接退出），并且云安全组对
+   **IPv4 和 IPv6 都放行 TCP 80、443**（若准备使用 `h3`，同步放行对应协议栈的 UDP 443）。
+3. **配置 DNS（安装前都保持灰云）**：
+   - 上行域名：**只配 `AAAA`**，指向服务器公网 IPv6；
+   - 下行域名：**只配 `A`**，指向服务器公网 IPv4。
 
    ```text
    up.example.com.    AAAA  2001:db8::10
    down.example.net.  A     203.0.113.10
    ```
 
-## 安装
+### 2. 运行安装
 
 ```bash
-sudo bash install.sh --non-interactive --mode hybrid \
-  --up-domain up.example.com --down-domain down.example.net \
-  [--cdn-address <IPv4 优选 IP 或优选域名>] \
-  [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
+curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
 ```
 
-交互模式下在方案菜单中选 3（可在“修改高级选项”中调整 ALPN、指纹和 ECH 配置）；也支持先加 `--check`
-做只读预检。
+选 **3（hybrid）**，依次输入上行域名、下行域名（可选填 IPv4 优选 IP 或优选域名）。
 
-- `--cdn`、`--no-ech`、`--vless-enc off` 和 `--xpadding-obfs off` 在这个方案里是固定的，传入会**直接报错退出**；
-- `--ech-config`、`--fingerprint`、`--alpn`、`--up-alpn` 和 `--down-alpn` 仍然可用（不建议传 `--fingerprint unsafe`）；上下行可分别选择 `h2` / `h3`（例如 `--up-alpn h3 --down-alpn h2`）；
-- `--cdn-address` 不能是 IPv6 地址。
+安装完成后会输出**两条链接**：
 
-脚本会检查：上行域名应解析到本机 IPv6，且没有 A 记录；下行域名在灰云阶段应解析到本机 IPv4，且没有
-指向本机的 AAAA 记录。不符合时只提醒，不中断。
-
-## 输出的链接
-
-| 链接 | 下行 | 何时可用 |
+| 链接 | 什么时候用 | 区别 |
 | --- | --- | --- |
-| **主链接** | 经 Cloudflare 连接下行域名（地址可以是优选 IP），带 `host` 和 ECH；`downloadSettings.sockopt` 中设置 `domainStrategy: UseIPv4`，让客户端固定通过 IPv4 连接 Cloudflare | 下行域名切换为橙云之后 |
-| **测试链接** | 直连下行域名，不带 ECH | 切换橙云之前，用来确认服务端正常 |
+| **测试链接** | 下行域名还是**灰云**时 | 下行直连服务器、不带 ECH，用来先确认服务端正常 |
+| **主链接** | 下行域名切换**橙云**后 | 下行经 Cloudflare（强制走 IPv4）并启用 ECH，日常使用这条 |
 
-两条链接的上行都直连上行域名，并且都带有 `encryption=`（VLESS Encryption 的客户端参数）和
-`flow=xtls-rprx-vision`。
+### 3. 放伪装站并切换 Cloudflare
 
-## Cloudflare 设置
+1. 分别为 `/var/www/<上行域名>/` 和 `/var/www/<下行域名>/` 放上两个完全不同的静态站点（做法见
+   [XHTTP · 放置伪装站点](xhttp.md#3-放置伪装站点)）。
+2. 先用**测试链接**在客户端测通。
+3. 登录 Cloudflare，按脚本打印的清单只对**下行域名**完成设置（详细说明见
+   [XHTTP · 配置 Cloudflare](xhttp.md#4-配置-cloudflare仅使用-cdn-时)）：
+   - SSL/TLS 选 **Full (strict)**；
+   - 关闭 **Always Use HTTPS**；
+   - 关闭 **Bot Fight Mode**（或给 XHTTP 路径加 WAF 跳过规则）；
+   - 确认 **Encrypted ClientHello (ECH)** 已打开；
+   - 如果下行用了 `h3`，确认 **HTTP/3 (with QUIC)** 已打开；
+   - 确认只保留 `A` 记录，将下行域名切为 **橙云**（上行域名始终保持灰云；下行是 GET 流，无需开 gRPC）。
+4. 切完橙云后，改用**主链接**正式连接。
 
-安装完成后，按脚本打印的清单为**下行域名**完成：
+---
 
-1. SSL/TLS 加密模式选 **Full (strict)**；
-2. 关闭 **Always Use HTTPS**；
-3. 关闭 **Bot Fight Mode**，或为 XHTTP 路径添加 WAF 跳过规则；
-4. 确认 **Encrypted ClientHello (ECH)** 已打开；
-5. 若下行启用了 `h3`（`--alpn h3` 或 `--down-alpn h3`），确认 **网络（Network）→ HTTP/3 (with QUIC)** 已打开；
-6. 只保留 A 记录，最后切换为**橙云**。
+## 客户端与选项说明
 
-上行域名始终保持灰云。下行是 GET 流，不需要打开 gRPC。每一项的说明见
-[XHTTP 方案 · 经过 Cloudflare CDN](xhttp.md#进阶经过-cloudflare-cdn)。
+- **客户端要求**：必须使用较新的 Xray 内核（**2026-07 及以上**，如新版 v2rayN / v2rayNG），才能完整支持
+  VLESS Encryption、XHTTP 上的 Vision、Padding 混淆和 ECH；mihomo 等其他内核未经验证。
+- **网络要求**：客户端所在网络必须**同时具备 IPv4 和 IPv6**，缺一侧就无法建连。
+- **固定项与可调项**：hybrid 固定启用 ECH、VLESS Encryption、Vision 和 XHTTP 混淆，无法关闭；
+  ALPN（上下行可分别选 `h2`/`h3`）、TLS 指纹和 `--ech-config` 可在高级选项或命令行里调整，详见
+  [CLI 参数参考](cli-reference.md)。
 
-## 客户端要求
-
-- 需要较新的 Xray 内核（2026-07 及以上），支持 VLESS Encryption、XHTTP 上的 Vision、XHTTP 混淆
-  （`xPaddingObfsMode`、`sessionIDPlacement`、`seqPlacement`）、ECH 和 `extra.downloadSettings`，
-  例如使用最新 Xray 内核的 v2rayN / v2rayNG（也避免旧版内核发出 `Go-http-client` 的 `User-Agent`）。
-  mihomo 等其他内核没有验证过；
-- 客户端所在网络必须**同时有 IPv4 和 IPv6**，否则上行或下行有一侧连不上。
-
-本仓库在本地验证过：由脚本生成的服务端配置和链接（上行经 IPv6、下行经 IPv4），以及 `UseIPv4` 确实对
-下行生效。ECH 的验证见 [XHTTP 方案 · ECH](xhttp.md#ech)。没有用真实的 Cloudflare 和真实的 IPv6 网络
-做过完整测试。
+> 注：本方案生成的配置、链接及 IPv4/IPv6 分流均已在本地环境验证，但尚未在真实公网 IPv6 + 真实 Cloudflare 生产域名下做全链路压测。

@@ -1,57 +1,62 @@
 # REALITY 方案
 
-VLESS + REALITY + Vision。Xray 直接监听 443，握手时借用一个外部站点（目标域名）的 TLS，
-不需要自己的域名和证书。
+**VLESS + REALITY + Vision**。不需要自己的域名和证书，Xray 直接监听 443，握手时借用一个外部
+HTTPS 站点的 TLS 证书；非授权探测会被原样转发给该站点。
+
+```mermaid
+flowchart LR
+    C["客户端"] -->|"TCP 443 · 伪装访问目标域名"| X["本机 Xray"]
+    X -->|"认证通过"| P["代理流量"]
+    X -->|"认证失败"| T["转发到外部目标站点"]
+```
 
 返回 [README](../README.md)。
 
-## 配置概览
+## 第一步：挑一个目标域名
+
+目标域名是你借用的**别人家的正常网站**——**不需要解析到你的服务器，也不要填你自己的节点域名**。
+
+好的目标域名满足几点：
+
+- 支持 **TLS 1.3** 和 **HTTP/2**，使用标准 443 端口；
+- 从你服务器所在机房访问稳定、延迟低；
+- 没有把域名套在大型 CDN 上（REALITY 会把认证失败的连接转发给目标站，选 CDN 容易被滥用成转发器）；
+- 不是来源不明或容易失效的小站。
+
+安装前脚本会先帮你测一下目标域名是否支持 TLS 1.3 和 HTTP/2，装完还会用 `xray tls ping` 复验一次；
+即使检查给出提醒，也不会中断或删掉已生成的配置。
+
+## 第二步：运行安装
+
+执行一键脚本，菜单选 **1**，输入目标域名即可：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
+```
+
+完成后脚本会打印服务器地址、UUID、公钥、Short ID、SNI 和一条 `vless://` 链接，直接导入客户端就能用。
+
+### 服务器公网地址识别不准怎么办？
+
+脚本默认会自动探测服务器公网 IP 并写进导入链接。如果你的 VPS 处于 NAT、多出口或带代理的环境，
+探测出的地址可能不是客户端实际能连的那个：
+
+- **交互模式**：在“修改高级选项”里直接改掉自动探测出的地址；
+- **命令行指定**：
+
+  ```bash
+  sudo bash install.sh --mode reality --domain www.example.com --address node.example.net
+  ```
+
+## 配置细节
 
 | 项目 | 值 |
 | --- | --- |
-| 协议 | VLESS |
-| 传输 | RAW/TCP |
-| 安全 | REALITY |
+| 协议 / 传输 / 安全 | VLESS · RAW/TCP · REALITY |
 | Flow | `xtls-rprx-vision` |
-| 监听 | `[::]:443` |
-| REALITY 回落入口 | `127.0.0.1:4431` |
-| 客户端指纹 | 默认 `chrome`，可用 `--fingerprint` 修改（不能用 `unsafe`） |
+| 监听端口 | `[::]:443`（回落入口 `127.0.0.1:4431`） |
+| 链接参数 | 使用 `type=tcp`（与服务端 `network: raw` 兼容，客户端识别率更高） |
+| 客户端指纹 | 默认 `chrome`；可用 `--fingerprint` 修改（不支持 `unsafe`） |
 
-导入链接使用 `type=tcp`。它与服务端的 `network: raw` 兼容，能被更多客户端识别。
-
-安装完成后，脚本会显示地址、UUID、公钥、Short ID、SNI 和导入链接。
-
-## 选择目标域名
-
-目标域名是握手时借用的外部 TLS 站点，**不需要解析到本机，也不要填自己的节点域名**。
-
-建议选择满足以下条件的站点：
-
-- 支持 TLS 1.3 和 HTTP/2；
-- 使用标准的 TCP 443 端口；
-- 从服务器所在网络访问稳定；
-- 与服务器的网络环境相对匹配；
-- 不需要额外跳转就能建立 TLS 连接。
-
-REALITY 会把认证失败的连接转发到目标站点，所以不要选 CDN 类的目标，否则服务器可能被滥用为
-大流量转发器。也不要使用来源不明的域名。
-
-在确认安装前，脚本会先用 `curl` 预检目标域名是否支持 TLS 1.3 和 HTTP/2，方便在覆写旧配置前发现问题；
-安装完成后，脚本还会用 `xray tls ping` 复验目标站点。检查失败时只给出警告，不会删除已生成的配置。
-
-## 服务器地址
-
-导入链接里的服务器地址默认通过公网服务自动探测。交互模式下，自动探测的结果会提前显示在“修改高级选项”
-和配置总览里，可以直接改写；若探测失败且处于交互终端，脚本也会要求手动输入。NAT、多出口或代理环境下
-探测结果可能不对，也可以直接用 `--address` 指定客户端实际应该连接的 IP 或域名：
-
-```bash
-sudo bash install.sh --non-interactive --mode reality --domain www.example.com --address node.example.net --force
-```
-
-## 路由规则
-
-1. REALITY 回落流量只允许访问所配置的目标域名，其余回落流量阻断；
-2. `geosite:google` 和 `geosite:google-cn` 直连；
-3. `geosite:cn` 和 `geoip:cn` 阻断；
-4. 其他流量直连。
+路由规则与其他方案一致，额外多一条：**REALITY 回落只允许访问所配目标域名**，其余回落流量阻断。
+修改路由或排查连不上，见 [运维与排障](operations.md)；完整命令行参数见 [CLI 参数参考](cli-reference.md)。
