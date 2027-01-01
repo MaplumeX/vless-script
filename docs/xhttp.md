@@ -28,7 +28,7 @@ VLESS + XHTTP + TLS。Caddy 在 443 上用你自己域名的真实证书终止 T
 | 上行 | 上行域名，ALPN `h2` |
 | 下行 | 下行域名（`extra.downloadSettings`），ALPN `h2`；全程 CDN 时与上行同一个域名 |
 | CDN | 可选，`--cdn up` 或 `--cdn full`（仅 Cloudflare），默认启用 ECH（可用 `--no-ech` 关闭） |
-| Padding 混淆 | 默认启用（`xPaddingObfsMode: true`，`tokenish`，每次安装随机生成自定义请求头）；可用 `--xpadding-obfs off` 关闭 |
+| Padding / 元数据混淆 | 默认启用（`xPaddingObfsMode: true`、`tokenish`、`sessionIDPlacement`、`seqPlacement` 均走每次安装随机生成的自定义请求头）；可用 `--xpadding-obfs off` 关闭 |
 | VLESS 层 | 经过 CDN 时默认启用 VLESS Encryption + Vision，否则默认 `none`；可用 `--vless-enc on/off` 修改 |
 | 客户端指纹 | 默认 `chrome`，可用 `--fingerprint` 修改，包括 `unsafe`（原生 Go TLS） |
 | 其他路径 | 每个域名各自的伪装站点 `/var/www/<域名>/`，默认为空 |
@@ -173,25 +173,29 @@ Cloudflare 的 ECH 配置并完成握手。但没有用真实的 Cloudflare 域�
 
 ## XHTTP Padding 混淆
 
-XHTTP 默认会在请求的 `Referer` 里附上 `?x_padding=XXXX…`、并在服务端响应头里返回 `X-Padding: XXXX…`
-（一长串重复的 `X`）。这一固定特征容易被 CDN 的自动化风控识别。
+XHTTP 默认会在请求的 `Referer` 里附上 `?x_padding=XXXX…`、在服务端响应头里返回 `X-Padding: XXXX…`
+（一长串重复的 `X`），并把会话 UUID 和包序号拼在 URL 路径末尾（`/<path>/<uuid>/<seq>`）。这些固定
+模式容易被 CDN 的自动化风控识别。
 
-因此，脚本在**所有 XHTTP 方案中默认启用** Xray 的 Padding 混淆（`xPaddingObfsMode: true`），
-对性能没有明显影响：
+因此，脚本在**所有 XHTTP 方案中默认启用** Xray 的 XHTTP 混淆，对性能没有明显影响：
 
-- `xPaddingMethod: "tokenish"`：把重复的 `X` 替换为随机 Base62 字符串；
-- `xPaddingPlacement: "header"`：放进单独的 HTTP 请求头和响应头，不拼接在 `Referer` 或 URL 查询参数里；
-- `xPaddingHeader`：每次安装随机生成一个普通风格的自定义请求头（例如 `X-Trace-Nonce`），避免所有人共用
-  同一个固定头名（也不会使用 `X-Cache` 这类容易与 CDN 冲突的头名）。
+- `xPaddingObfsMode: true`、`xPaddingMethod: "tokenish"`、`xPaddingPlacement: "header"`：把重复的
+  `X` 替换为随机 Base62 字符串，并放进独立的 HTTP 请求头/响应头；
+- `sessionIDPlacement: "header"`、`seqPlacement: "header"`：把会话 ID 和 `packet-up` 包序号从
+  URL 路径移入 HTTP 请求头，让请求路径始终保持干净的 `/<path>`；
+- `xPaddingHeader`、`sessionIDKey`、`seqKey`：每次安装随机生成 3 个互不相同的普通风格自定义请求头
+  （例如 `X-Trace-Nonce`、`X-Client-Id`、`X-Req-Stamp`），避免所有人共用固定头名，也避开 `X-Cache`
+  这类容易与 CDN 冲突的头名。
 
 服务端通过 `xhttpSettings.extra` 启用，客户端则同时写入链接 `extra` 的顶层和 `downloadSettings.xhttpSettings`
-中，保证上下行分离时两条连接都符合服务端校验。
+中，保证上下行分离时两条连接都符合服务端校验且路径格式一致。
 
 需要知道：
 
 - 服务端只有一个 `xhttp-in` 入站，所以**一次安装的所有链接会一起生效**；
-- 该功能需要较新的 Xray 内核（v26.2 及以上）。如果使用的旧客户端或第三方内核（如 mihomo）不支持、
-  导致服务端报 `invalid padding`（HTTP 400），可以加 `--xpadding-obfs off` 重新安装关闭它。
+- `sessionIDPlacement` / `sessionIDKey` 使用新版字段名，需要较新的 Xray 内核（2026-07 及以上，
+  v26.7+）。如果使用的旧客户端或第三方内核（如 mihomo）不支持、导致服务端报 `invalid padding`
+  （HTTP 400）或会话无法建立，可以加 `--xpadding-obfs off` 重新安装关闭它。
 
 ## VLESS Encryption + Vision
 

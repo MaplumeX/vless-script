@@ -13,7 +13,7 @@ Cloudflare 并启用 ECH；VLESS 层固定启用 VLESS Encryption 和 Vision。
 | 域名 | 上行域名，灰云，**只配 AAAA** | 下行域名，橙云，**只配 A** |
 | 路径 | 客户端 →（IPv6）→ 本机 Caddy | 客户端 →（IPv4）→ Cloudflare →（IPv4 回源）→ 本机 Caddy |
 | 安全层 | TLS（Caddy 签发的证书） | TLS（Cloudflare 终止）+ ECH |
-| XHTTP | `stream-up` + Padding 混淆（`tokenish`，随机自定义请求头） | 下行 GET 流（`extra.downloadSettings`，同步 Padding 混淆） |
+| XHTTP | `stream-up` + 混淆（`tokenish` Padding + Session ID / Seq 走随机自定义请求头） | 下行 GET 流（`extra.downloadSettings`，同步混淆） |
 | VLESS 层 | VLESS Encryption（`mlkem768x25519plus`，X25519 认证，`xorpub`）+ Vision，作用于整个会话 | 同左 |
 
 前端、回源和伪装站点与 XHTTP 方案相同。
@@ -92,9 +92,10 @@ sudo bash install.sh --mode hybrid \
 
 ## 客户端要求
 
-- 需要较新的 Xray 内核（v26.2 及以上），支持 VLESS Encryption、XHTTP 上的 Vision、Padding 混淆
-  （`xPaddingObfsMode`）、ECH 和 `extra.downloadSettings`，例如使用最新 Xray 内核的 v2rayN /
-  v2rayNG（也避免旧版内核发出 `Go-http-client` 的 `User-Agent`）。mihomo 等其他内核没有验证过；
+- 需要较新的 Xray 内核（2026-07 及以上），支持 VLESS Encryption、XHTTP 上的 Vision、XHTTP 混淆
+  （`xPaddingObfsMode`、`sessionIDPlacement`、`seqPlacement`）、ECH 和 `extra.downloadSettings`，
+  例如使用最新 Xray 内核的 v2rayN / v2rayNG（也避免旧版内核发出 `Go-http-client` 的 `User-Agent`）。
+  mihomo 等其他内核没有验证过；
 - 客户端所在网络必须**同时有 IPv4 和 IPv6**，否则上行或下行有一侧连不上。
 
 本仓库在本地验证过：由脚本生成的服务端配置和链接（上行经 IPv6、下行经 IPv4），以及 `UseIPv4` 确实对

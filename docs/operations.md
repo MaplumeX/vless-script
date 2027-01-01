@@ -99,10 +99,11 @@ REALITY：
 XHTTP：
 
 - 证书没签下来，通常是 DNS 没生效，或 80 / 443 入站没放行；
-- 客户端是否支持 XHTTP、Padding 混淆（`xPaddingObfsMode`）和 `extra.downloadSettings`；若服务端
-  Xray 日志出现 `invalid padding`（HTTP 400），通常是客户端内核过老不支持 Padding 混淆，或手动配置时
-  漏掉了 `extra` / `downloadSettings.xhttpSettings` 中的混淆字段；旧客户端可以用 `--xpadding-obfs off`
-  重装；在 mihomo 中手动配置时，还需要设置 `client-fingerprint` 与链接里的 `fp` 一致；
+- 客户端是否支持 XHTTP、混淆字段（`xPaddingObfsMode`、`sessionIDPlacement`、`seqPlacement`）和
+  `extra.downloadSettings`；若服务端 Xray 日志出现 `invalid padding`（HTTP 400）或会话无法建立，
+  通常是客户端内核过老（需 2026-07+ Xray 内核），或手动配置时漏掉了 `extra` /
+  `downloadSettings.xhttpSettings` 中的混淆字段；旧客户端可以用 `--xpadding-obfs off` 重装；在
+  mihomo 中手动配置时，还需要设置 `client-fingerprint` 与链接里的 `fp` 一致；
 - 链接里有 `encryption=mlkem768…` 时，客户端内核是否足够新。旧客户端可以用 `--vless-enc off` 重装。
 
 经过 Cloudflare 时：

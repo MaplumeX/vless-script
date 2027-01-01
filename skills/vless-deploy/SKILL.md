@@ -67,9 +67,9 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
   Cloudflare 能看到 UUID 和访问目标；
 - 执行脚本前，所有域名都必须是灰云，否则证书签不下来。
 
-全部 XHTTP 方案默认启用 Padding 混淆（`--xpadding-obfs on`，用随机自定义请求头和 `tokenish`
-替换默认的 `x_padding=XXXX…` 特征），需要较新的 Xray 内核（v26.2+）。用户的旧客户端或第三方
-内核不支持时，可以加 `--xpadding-obfs off` 关闭。
+全部 XHTTP 方案默认启用混淆（`--xpadding-obfs on`，用随机自定义请求头和 `tokenish` 替换默认的
+`x_padding=XXXX…`，并把 Session ID 和 Seq 从 URL 路径移入随机请求头），需要较新的 Xray 内核
+（2026-07+）。用户的旧客户端或第三方内核不支持时，可以加 `--xpadding-obfs off` 关闭。
 
 不经过 CDN 时默认不启用 VLESS Encryption；用户明确想要 Vision 的填充时，可以加 `--vless-enc on`。
 
@@ -266,15 +266,16 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
   - 证书没签下来，通常是 DNS 没生效，或 80/443 入站没放行；
   - 用 `curl --resolve <域名>:443:127.0.0.1 https://<域名><路径>/x` 测试，返回 502 说明
     Xray 没在运行；
-  - 客户端需要支持 xhttp、Padding 混淆（`xPaddingObfsMode`）和 `extra.downloadSettings`；
-    若 Xray 日志报 `invalid padding`（HTTP 400），通常是客户端内核过老或手动配置漏掉了混淆字段，
-    旧客户端可加 `--xpadding-obfs off` 重装；在 mihomo 中手动配置时还要设置 `client-fingerprint`，
-    值与链接里的 `fp` 一致（默认 `chrome`），mihomo 留空时会用原生 Go TLS。
+  - 客户端需要支持 xhttp、混淆字段（`xPaddingObfsMode`、`sessionIDPlacement`、`seqPlacement`）和
+    `extra.downloadSettings`；若 Xray 日志报 `invalid padding`（HTTP 400）或会话无法建立，通常是
+    客户端内核过老（需 2026-07+）或手动配置漏掉了混淆字段，旧客户端可加 `--xpadding-obfs off` 重装；
+    在 mihomo 中手动配置时还要设置 `client-fingerprint`，值与链接里的 `fp` 一致（默认 `chrome`），
+    mihomo 留空时会用原生 Go TLS。
 - 启用了 VLESS Encryption（链接里有 `encryption=mlkem768…`）的节点连不上时：先确认客户端内核
   足够新，能识别 `encryption=` 和 `flow=xtls-rprx-vision`；旧客户端可以改用 `--vless-enc off` 重装。
 - hybrid 连不上时，除上面几项外：
-  - 客户端内核是否足够新（v26.2+），能识别链接里的 `encryption=`、`flow=xtls-rprx-vision`、
-    Padding 混淆和 ECH；
+  - 客户端内核是否足够新（2026-07+），能识别链接里的 `encryption=`、`flow=xtls-rprx-vision`、
+    XHTTP 混淆字段和 ECH；
   - 客户端网络是否同时有 IPv4 和 IPv6（`curl -6 https://api64.ipify.org`）；
   - 上行域名是否只有 AAAA、仍是灰云；云安全组是否对 IPv6 放行了 443；
   - 测试链接能用、主链接不能用时，问题在 Cloudflare 这一段（橙云、SSL 模式、WAF、ECH 开关）。

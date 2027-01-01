@@ -117,7 +117,7 @@ curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
 | `--no-ech` | XHTTP | 为 CDN 链接关闭 ECH（兼容不支持 ECH 的客户端或网络） |
 | `--ech-config` | XHTTP、hybrid | ECH 配置来源，默认 `cloudflare-ech.com+https://dns.alidns.com/dns-query`；指定时自动启用 ECH |
 | `--vless-enc` | XHTTP | `on` / `off`，是否启用 VLESS Encryption + Vision；经过 CDN 时默认 `on`，否则默认 `off` |
-| `--xpadding-obfs` | XHTTP | `on` / `off`，是否启用 XHTTP Padding 混淆，默认 `on`；hybrid 固定启用 |
+| `--xpadding-obfs` | XHTTP | `on` / `off`，是否启用 XHTTP 混淆（Padding 混淆 + Session ID / Seq 移入请求头），默认 `on`；hybrid 固定启用 |
 | `--fingerprint` | 全部 | 客户端 TLS 指纹，默认 `chrome`；`unsafe`（原生 Go TLS）只能用于 XHTTP |
 | `-f, --force` | 全部 | 不询问，直接覆盖已有的 Xray / Caddy 配置 |
 | `-h, --help` | — | 显示帮助 |
@@ -168,7 +168,7 @@ Cloudflare 设置清单。
 
 - 用 [XTLS/Xray-install](https://github.com/XTLS/Xray-install) 官方脚本安装或升级 Xray，
   Alpine 使用官方的 Alpine 安装器；
-- 生成 UUID；REALITY 另生成 X25519 密钥对和 Short ID，XHTTP 另生成随机路径和随机 Padding 混淆请求头；
+- 生成 UUID；REALITY 另生成 X25519 密钥对和 Short ID，XHTTP 另生成随机路径和随机混淆请求头；
 - XHTTP 和 hybrid：通过系统包管理器安装 Caddy，自动申请证书；在 systemd 上移除
   `caddy.service` 对 `network-online.target` 的硬依赖，避免部分 VPS 镜像重启后 Caddy 无法启动；
 - 下载 Loyalsoldier 的 `geoip.dat` 和 `geosite.dat`，每周一 04:30 自动更新；

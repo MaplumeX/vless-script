@@ -37,6 +37,8 @@ ech_config_set="false"
 site_domains=()
 xpadding_obfs=""
 xpadding_header=""
+xsession_header=""
+xseq_header=""
 vless_enc=""
 vless_decryption="none"
 vless_encryption="none"
@@ -112,8 +114,9 @@ usage() {
       --vless-enc      xhttp 方案是否启用 VLESS Encryption + Vision（on / off）；
                        经过 CDN 时默认 on，不经过时默认 off。所有链接一起生效，
                        需要较新的 Xray 内核。hybrid 固定启用
-      --xpadding-obfs  xhttp 方案是否启用 XHTTP Padding 混淆（on / off，默认 on）；
-                       用随机请求头和 tokenish 替换默认的 x_padding=XXXX… 特征。
+      --xpadding-obfs  xhttp 方案是否启用 XHTTP 混淆（on / off，默认 on）；
+                       用随机请求头和 tokenish 替换默认的 x_padding=XXXX…，
+                       并把 URL 中的 Session ID 和 Seq 移入随机请求头。
                        所有链接一起生效，需要较新的 Xray 内核。hybrid 固定启用
       --fingerprint    写入导入链接的客户端 TLS 指纹，默认 chrome；可选 chrome、firefox、
                        safari、ios、android、edge、360、qq、random、randomized、
@@ -571,7 +574,7 @@ MENU
   fi
 }
 
-# 全部 XHTTP 方案默认启用 Padding 混淆，避免默认的 x_padding=XXXX… 请求/响应头特征。
+# 全部 XHTTP 方案默认启用混淆，替换默认的 x_padding=XXXX… 并把 Session ID / Seq 移入随机请求头。
 configure_xpadding_obfs() {
   case "$xpadding_obfs" in
     "") xpadding_obfs="on" ;;
@@ -580,9 +583,9 @@ configure_xpadding_obfs() {
   esac
 
   if [[ "$xpadding_obfs" == "on" ]]; then
-    info "启用 XHTTP Padding 混淆（tokenish，随机自定义请求头）。"
+    info "启用 XHTTP 混淆（tokenish Padding + Session ID / Seq 移入随机请求头）。"
   else
-    info "已关闭 XHTTP Padding 混淆（使用默认 x_padding）。"
+    info "已关闭 XHTTP 混淆（使用默认 x_padding 和路径参数）。"
   fi
 }
 
@@ -901,10 +904,21 @@ download_geodata() {
   install -m 0644 "${asset_tmp_dir}/geosite.dat" "${ASSET_DIR}/geosite.dat"
 }
 
-generate_credentials() {
-  local key_output r1 r2
+random_custom_header() {
+  local r1 r2
   local -a hdr_prefixes=(App Asset Client Ctx Device Edge Event Page Req Route Scope Site State Trace Ui View)
   local -a hdr_suffixes=(Check Code Digest Hash Id Key Mark Meta Nonce Ref Seed Sig Stamp Tag Token Ver)
+
+  r1="$(openssl rand -hex 2)"
+  r2="$(openssl rand -hex 2)"
+  [[ "$r1" =~ ^[0-9a-f]{4}$ && "$r2" =~ ^[0-9a-f]{4}$ ]] || die "XHTTP 随机请求头生成失败。"
+  printf 'X-%s-%s' \
+    "${hdr_prefixes[$((16#$r1 % ${#hdr_prefixes[@]}))]}" \
+    "${hdr_suffixes[$((16#$r2 % ${#hdr_suffixes[@]}))]}"
+}
+
+generate_credentials() {
+  local key_output
 
   uuid="$("$XRAY_BIN" uuid | tr -d '\r\n')"
   [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || die "UUID 生成失败。"
@@ -921,10 +935,15 @@ generate_credentials() {
     xhttp_path="/$(openssl rand -hex 8)"
     [[ "$xhttp_path" =~ ^/[0-9a-f]{16}$ ]] || die "XHTTP 路径生成失败。"
     if [[ "$xpadding_obfs" == "on" ]]; then
-      r1="$(openssl rand -hex 2)"
-      r2="$(openssl rand -hex 2)"
-      [[ "$r1" =~ ^[0-9a-f]{4}$ && "$r2" =~ ^[0-9a-f]{4}$ ]] || die "XHTTP Padding 请求头生成失败。"
-      xpadding_header="X-${hdr_prefixes[$((16#$r1 % ${#hdr_prefixes[@]}))]}-${hdr_suffixes[$((16#$r2 % ${#hdr_suffixes[@]}))]}"
+      xpadding_header="$(random_custom_header)"
+      xsession_header="$(random_custom_header)"
+      while [[ "$xsession_header" == "$xpadding_header" ]]; do
+        xsession_header="$(random_custom_header)"
+      done
+      xseq_header="$(random_custom_header)"
+      while [[ "$xseq_header" == "$xpadding_header" || "$xseq_header" == "$xsession_header" ]]; do
+        xseq_header="$(random_custom_header)"
+      done
     fi
   fi
 
@@ -1029,7 +1048,11 @@ xhttp_inbounds_json() {
             \"xPaddingObfsMode\": true,
             \"xPaddingMethod\": \"tokenish\",
             \"xPaddingPlacement\": \"header\",
-            \"xPaddingHeader\": \"${xpadding_header}\"
+            \"xPaddingHeader\": \"${xpadding_header}\",
+            \"sessionIDPlacement\": \"header\",
+            \"sessionIDKey\": \"${xsession_header}\",
+            \"seqPlacement\": \"header\",
+            \"seqKey\": \"${xseq_header}\"
           }"
   fi
   # Caddy 转发时总会加上 X-Forwarded-Proto，并用自己看到的来源覆盖 X-Forwarded-For；
@@ -1355,7 +1378,7 @@ xhttp_extra_json() {
   local obfs_fields="" top_prefix=""
 
   if [[ "$xpadding_obfs" == "on" ]]; then
-    obfs_fields="\"xPaddingObfsMode\":true,\"xPaddingMethod\":\"tokenish\",\"xPaddingPlacement\":\"header\",\"xPaddingHeader\":\"${xpadding_header}\""
+    obfs_fields="\"xPaddingObfsMode\":true,\"xPaddingMethod\":\"tokenish\",\"xPaddingPlacement\":\"header\",\"xPaddingHeader\":\"${xpadding_header}\",\"sessionIDPlacement\":\"header\",\"sessionIDKey\":\"${xsession_header}\",\"seqPlacement\":\"header\",\"seqKey\":\"${xseq_header}\""
     top_prefix="${obfs_fields},"
   fi
 
@@ -1457,7 +1480,8 @@ print_xhttp_result() {
   printf 'UUID：%s\n' "$uuid"
   printf 'XHTTP 路径：%s\n' "$xhttp_path"
   if [[ "$xpadding_obfs" == "on" ]]; then
-    printf 'XHTTP Padding 混淆：已启用（请求头 %s，tokenish）\n' "$xpadding_header"
+    printf 'XHTTP 混淆：已启用（Padding：%s，Session：%s，Seq：%s）\n' \
+      "$xpadding_header" "$xsession_header" "$xseq_header"
   fi
   printf '客户端指纹：%s\n' "$fingerprint"
   if [[ "$vless_encryption" != "none" ]]; then
