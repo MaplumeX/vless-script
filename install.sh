@@ -2063,6 +2063,13 @@ ${inbounds}
       {
         "type": "field",
         "domain": [
+          "geosite:category-ads-all"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "domain": [
           "geosite:google",
           "geosite:google-cn"
         ],

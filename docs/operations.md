@@ -47,11 +47,12 @@ caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 脚本生成的路由顺序如下（Geo 数据来自 Loyalsoldier，每周一 04:30 自动更新）：
 
 1. REALITY 回落流量仅放行目标域名，其余回落阻断（仅 REALITY）；
-2. `geosite:google`、`geosite:google-cn` 直连；
-3. `geosite:cn`、`geoip:cn` **阻断**（默认不代理中国大陆站点和 IP）；
-4. 其余流量直连。
+2. `geosite:category-ads-all` **阻断**（拦截常见广告与追踪域名）；
+3. `geosite:google`、`geosite:google-cn` 直连；
+4. `geosite:cn`、`geoip:cn` **阻断**（默认不代理中国大陆站点和 IP）；
+5. 其余流量直连。
 
-如果希望放开大陆流量，编辑 `/usr/local/etc/xray/config.json` 删掉对应规则，跑完 `xray run -test` 后重启 Xray 即可。
+如果希望关闭广告拦截或放开大陆流量，编辑 `/usr/local/etc/xray/config.json` 删掉对应规则，跑完 `xray run -test` 后重启 Xray 即可。
 
 ---
 

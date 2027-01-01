@@ -98,7 +98,7 @@ hybrid 所需的特性依赖较新的 Xray 内核（2026-07+）；旧客户端�
 - 用官方脚本安装或更新 Xray，并按需通过系统包管理器安装 Caddy（systemd 下会移除 Caddy 对 `network-online.target` 的硬依赖，避免重启后起不来）；
 - 下载 Loyalsoldier 的 `geoip.dat` / `geosite.dat`，每周一 04:30 自动更新；
 - 写入配置前自动做语法校验与端口检查；若本机启用了 UFW 或 firewalld，自动放行所需端口；
-- 默认路由规则：**阻断中国大陆域名和 IP**，Google 域名直连，其余流量直连（需要放开可自行修改配置中的 `routing.rules`）。
+- 默认路由规则：**阻断常见广告域名**与**中国大陆域名和 IP**，Google 域名直连，其余流量直连（需要放开可自行修改配置中的 `routing.rules`）。
 
 ## 更多文档
 
