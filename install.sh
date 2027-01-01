@@ -29,6 +29,9 @@ up_domain=""
 down_domain=""
 server_address=""
 fingerprint="chrome"
+alpn=""
+up_alpn=""
+down_alpn=""
 cdn_mode=""
 cdn_address=""
 ech=""
@@ -83,12 +86,12 @@ usage() {
   sudo bash install.sh --mode reality --domain example.com [--address 203.0.113.10] [--force]
   sudo bash install.sh --mode xhttp --up-domain up.example.com --down-domain down.example.com
                        [--cdn up [--cdn-address 104.16.0.1] [--no-ech]] [--vless-enc on|off]
-                       [--xpadding-obfs on|off] [--force]
+                       [--xpadding-obfs on|off] [--alpn h2|h3] [--force]
   sudo bash install.sh --mode xhttp --cdn full --domain cdn.example.com
                        [--cdn-address 104.16.0.1] [--no-ech] [--vless-enc on|off]
-                       [--xpadding-obfs on|off] [--force]
+                       [--xpadding-obfs on|off] [--alpn h2|h3] [--force]
   sudo bash install.sh --mode hybrid --up-domain up.example.com --down-domain down.example.com
-                       [--cdn-address 104.16.0.1] [--force]
+                       [--cdn-address 104.16.0.1] [--alpn h2|h3] [--force]
 
 参数：
   -m, --mode           安装方案：reality（VLESS + REALITY + Vision）、
@@ -121,6 +124,10 @@ usage() {
       --fingerprint    写入导入链接的客户端 TLS 指纹，默认 chrome；可选 chrome、firefox、
                        safari、ios、android、edge、360、qq、random、randomized、
                        randomizednoalpn，以及仅 xhttp 方案可用的 unsafe（原生 Go TLS）
+      --alpn           xhttp / hybrid 客户端连接的 ALPN（h2 或 h3，默认 h2），同时作用于上行和下行；
+                       h3 走 HTTP/3（QUIC / UDP 443），uTLS 指纹对 h3 连接不生效
+      --up-alpn        仅设置上行连接的 ALPN（h2 或 h3），覆盖 --alpn
+      --down-alpn      仅设置下行连接的 ALPN（h2 或 h3），覆盖 --alpn；--cdn full 时忽略
   -f, --force          无交互覆盖已有 Xray / Caddy 配置
   -h, --help           显示帮助
 
@@ -195,6 +202,21 @@ while (($# > 0)); do
     --fingerprint)
       (($# >= 2)) || die "$1 缺少参数"
       fingerprint="${2,,}"
+      shift 2
+      ;;
+    --alpn)
+      (($# >= 2)) || die "$1 缺少参数"
+      alpn="${2,,}"
+      shift 2
+      ;;
+    --up-alpn)
+      (($# >= 2)) || die "$1 缺少参数"
+      up_alpn="${2,,}"
+      shift 2
+      ;;
+    --down-alpn)
+      (($# >= 2)) || die "$1 缺少参数"
+      down_alpn="${2,,}"
       shift 2
       ;;
     -f | --force)
@@ -329,12 +351,17 @@ EOF
       warn "--up-domain/--down-domain 仅用于 xhttp 方案，已忽略。"
     [[ -z "$cdn_mode" && -z "$cdn_address" && -z "$ech" && "$ech_config_set" != "true" && -z "$vless_enc" && -z "$xpadding_obfs" ]] ||
       warn "--cdn/--cdn-address/--ech/--no-ech/--ech-config/--vless-enc/--xpadding-obfs 仅用于 xhttp 方案，已忽略。"
+    [[ -z "$alpn" && -z "$up_alpn" && -z "$down_alpn" ]] ||
+      warn "--alpn/--up-alpn/--down-alpn 仅用于 xhttp / hybrid 方案，已忽略。"
     cdn_mode=""
     cdn_address=""
     ech=""
     ech_config_set="false"
     vless_enc=""
     xpadding_obfs=""
+    alpn=""
+    up_alpn=""
+    down_alpn=""
   elif [[ "$mode" == "hybrid" ]]; then
     [[ -z "$reality_domain" ]] || warn "--domain 不用于 hybrid 方案，已忽略。"
     [[ -z "$server_address" ]] || warn "--address 仅用于 reality 方案，已忽略。"
@@ -589,6 +616,56 @@ configure_xpadding_obfs() {
   fi
 }
 
+validate_alpn_value() {
+  local flag="$1" val="$2"
+
+  case "$val" in
+    "" | h2 | h3) ;;
+    *) die "${flag} 只接受 h2 或 h3：${val}" ;;
+  esac
+}
+
+uses_h3() {
+  [[ "$up_alpn" == "h3" || ("$cdn_mode" != "full" && "$down_alpn" == "h3") ]]
+}
+
+cdn_uses_h3() {
+  case "$cdn_mode" in
+    up | full) [[ "$up_alpn" == "h3" ]] ;;
+    down) [[ "$down_alpn" == "h3" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+configure_alpn() {
+  local base
+
+  validate_alpn_value --alpn "$alpn"
+  validate_alpn_value --up-alpn "$up_alpn"
+  validate_alpn_value --down-alpn "$down_alpn"
+
+  base="${alpn:-h2}"
+  up_alpn="${up_alpn:-$base}"
+  if [[ "$cdn_mode" == "full" ]]; then
+    [[ -z "$down_alpn" ]] || warn "全程 CDN 不使用独立下行连接，--down-alpn 已忽略。"
+    down_alpn="$up_alpn"
+  else
+    down_alpn="${down_alpn:-$base}"
+  fi
+
+  if [[ "$cdn_mode" == "full" ]]; then
+    info "ALPN：${up_alpn}"
+  elif [[ "$up_alpn" == "$down_alpn" ]]; then
+    info "ALPN：${up_alpn}（上行与下行）"
+  else
+    info "ALPN：上行 ${up_alpn}，下行 ${down_alpn}"
+  fi
+
+  if uses_h3; then
+    warn "已启用 ALPN h3（HTTP/3 over QUIC）：请确认云安全组放行 UDP ${PORT}；uTLS 指纹（--fingerprint）对 h3 连接不生效，且部分网络可能对 UDP/QUIC 限速或阻断。"
+  fi
+}
+
 install_dependencies() {
   if command -v curl >/dev/null 2>&1 &&
     command -v openssl >/dev/null 2>&1 &&
@@ -729,14 +806,20 @@ confirm_caddy_overwrite() {
   [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
 }
 
-# 用法：check_port <端口> <允许占用的进程名>...
+# 用法：check_port <tcp|udp> <端口> <允许占用的进程名>...
 check_port() {
-  local port="$1"
-  shift
+  local proto="$1" port="$2"
+  shift 2
+  local ss_flag="-ltnp" proto_label="TCP"
   local listeners line proc allowed
 
+  if [[ "$proto" == "udp" ]]; then
+    ss_flag="-lunp"
+    proto_label="UDP"
+  fi
+
   command -v ss >/dev/null 2>&1 || return 0
-  listeners="$(ss -H -ltnp "sport = :${port}" 2>/dev/null || true)"
+  listeners="$(ss -H "$ss_flag" "sport = :${port}" 2>/dev/null || true)"
   [[ -z "$listeners" ]] && return 0
 
   while IFS= read -r line; do
@@ -748,9 +831,9 @@ check_port() {
       fi
     done
     [[ "$allowed" == "true" ]] ||
-      die "TCP ${port} 已被其他程序占用，请先释放该端口：${line}"
+      die "${proto_label} ${port} 已被其他程序占用，请先释放该端口：${line}"
   done <<<"$listeners"
-  info "TCP ${port} 当前由本脚本管理的服务占用，将更新配置。"
+  info "${proto_label} ${port} 当前由本脚本管理的服务占用，将更新配置。"
 }
 
 check_ports() {
@@ -767,11 +850,12 @@ check_ports() {
         fi
       fi
     fi
-    check_port "$PORT" xray
+    check_port tcp "$PORT" xray
   else
-    check_port "$PORT" xray caddy
-    check_port 80 caddy
-    check_port "$XHTTP_LOCAL_PORT" xray
+    check_port tcp "$PORT" xray caddy
+    ! uses_h3 || check_port udp "$PORT" caddy
+    check_port tcp 80 caddy
+    check_port tcp "$XHTTP_LOCAL_PORT" xray
   fi
 }
 
@@ -1339,6 +1423,14 @@ verify_https() {
       warn "${domain} 的 HTTPS 暂不可用；请检查 DNS 解析、80/443 入站，并运行 rc-service caddy status 排查。"
     fi
   done
+
+  if uses_h3 && command -v ss >/dev/null 2>&1; then
+    if ss -H -lunp "sport = :${PORT}" 2>/dev/null | grep -q '"caddy"'; then
+      info "Caddy 已在 UDP ${PORT} 监听（HTTP/3 可用）。"
+    else
+      warn "未检测到 Caddy 在 UDP ${PORT} 上监听，ALPN h3 可能无法连通，请检查 Caddy 日志。"
+    fi
+  fi
 }
 
 print_status_hint() {
@@ -1396,8 +1488,8 @@ xhttp_extra_json() {
   fi
   [[ -z "$obfs_fields" ]] || xhttp_extra+=",${obfs_fields}"
   # 显式写出指纹：Xray 系客户端留空时默认 chrome，mihomo 留空时却是原生 Go TLS。
-  printf '{%s"downloadSettings":{"address":"%s","port":%s,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"%s","alpn":["h2"],"fingerprint":"%s"%s},"xhttpSettings":{"path":"%s"%s}%s}}' \
-    "$top_prefix" "$address" "$PORT" "$down_domain" "$fingerprint" "$tls_extra" "$xhttp_path" "$xhttp_extra" "$sockopt"
+  printf '{%s"downloadSettings":{"address":"%s","port":%s,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"%s","alpn":["%s"],"fingerprint":"%s"%s},"xhttpSettings":{"path":"%s"%s}%s}}' \
+    "$top_prefix" "$address" "$PORT" "$down_domain" "$down_alpn" "$fingerprint" "$tls_extra" "$xhttp_path" "$xhttp_extra" "$sockopt"
 }
 
 # 用法：xhttp_link <连接地址> <XHTTP 模式> <备注> <split|split-cdn|single> [额外查询参数]
@@ -1410,9 +1502,9 @@ xhttp_link() {
   extra_json="$(xhttp_extra_json "$layout")"
   [[ -z "$extra_json" ]] || extra_param="&extra=$(urlencode "$extra_json")"
   [[ -z "$vless_flow" ]] || flow_param="&flow=${vless_flow}"
-  printf 'vless://%s@%s:%s?encryption=%s%s&security=tls&sni=%s%s&alpn=h2&fp=%s&type=xhttp&path=%s&mode=%s%s#%s' \
+  printf 'vless://%s@%s:%s?encryption=%s%s&security=tls&sni=%s%s&alpn=%s&fp=%s&type=xhttp&path=%s&mode=%s%s#%s' \
     "$uuid" "$address" "$PORT" "$(urlencode "$vless_encryption")" "$flow_param" "$up_domain" \
-    "$extra_query" "$fingerprint" "$(urlencode "$xhttp_path")" "$link_mode" "$extra_param" "$name"
+    "$extra_query" "$up_alpn" "$fingerprint" "$(urlencode "$xhttp_path")" "$link_mode" "$extra_param" "$name"
 }
 
 # 上行经过 CDN 的链接的额外查询参数：Host 头，以及可选的 ECH。
@@ -1437,6 +1529,9 @@ print_cdn_checklist() {
   if [[ "$ech" == "true" ]]; then
     steps+=("确认 SSL/TLS → 边缘证书 中的 Encrypted ClientHello (ECH) 为开启状态（免费套餐默认开启）")
   fi
+  if cdn_uses_h3; then
+    steps+=("确认 网络（Network）中的 HTTP/3 (with QUIC) 为开启状态（免费套餐默认开启）")
+  fi
   case "$cdn_mode" in
     up) steps+=("可选：开启 gRPC 后，可把上行 CDN 链接中的 mode=packet-up 改为 mode=stream-up") ;;
     full) steps+=("可选：开启 gRPC 后，可尝试把链接中的 mode=packet-up 改为 mode=stream-one，减少请求数") ;;
@@ -1451,6 +1546,9 @@ print_cdn_checklist() {
   printf '  验证：curl -sI https://%s/ 的响应头中应包含 cf-ray\n' "$cdn_dom"
   if [[ "$ech" == "true" ]]; then
     printf '  注意：ECH 由 Cloudflare 终止，切换为橙云之前带 ECH 的链接无法连通。\n'
+  fi
+  if cdn_uses_h3 && [[ -n "$cdn_address" ]]; then
+    printf '  注意：经过 CDN 的连接启用了 h3，请确认优选地址 %s 支持 UDP %s。\n' "$cdn_address" "$PORT"
   fi
   case "$cdn_mode" in
     up) printf '  注意：%s 必须保持灰云（仅 DNS）并直连本机。\n' "$down_domain" ;;
@@ -1484,6 +1582,13 @@ print_xhttp_result() {
       "$xpadding_header" "$xsession_header" "$xseq_header"
   fi
   printf '客户端指纹：%s\n' "$fingerprint"
+  if [[ "$cdn_mode" == "full" ]]; then
+    printf 'ALPN：%s\n' "$up_alpn"
+  elif [[ "$up_alpn" == "$down_alpn" ]]; then
+    printf 'ALPN：%s（上行与下行）\n' "$up_alpn"
+  else
+    printf 'ALPN：上行 %s，下行 %s\n' "$up_alpn" "$down_alpn"
+  fi
   if [[ "$vless_encryption" != "none" ]]; then
     printf 'VLESS Encryption（客户端）：%s\n' "$vless_encryption"
     printf 'Flow：%s\n' "$vless_flow"
@@ -1538,6 +1643,13 @@ print_xhttp_result() {
       printf '客户端要求：所有链接都启用了 XHTTP Padding 混淆，需要较新的 Xray 内核（旧客户端可加 --xpadding-obfs off 重装）。\n\n'
     fi
   fi
+  if uses_h3; then
+    if [[ "$mode" == "hybrid" && "$up_alpn" == "h3" ]]; then
+      printf 'ALPN 提醒：已启用 h3（QUIC），请确认云安全组对 IPv6 放行 UDP %s（若使用测试链接或下行也用 h3，还需放行 IPv4 UDP %s）；uTLS 指纹对 h3 连接不生效。\n\n' "$PORT" "$PORT"
+    else
+      printf 'ALPN 提醒：已启用 h3（QUIC），请确认云安全组已放行 UDP %s；uTLS 指纹对 h3 连接不生效。\n\n' "$PORT"
+    fi
+  fi
   printf 'Xray 配置：%s\n' "$CONFIG_FILE"
   printf 'Caddy 配置：%s\n' "$CADDY_FILE"
   printf '伪装站点目录：%s\n' "$site_dirs"
@@ -1568,6 +1680,7 @@ main() {
     prompt_cdn_options
     prompt_vless_enc
     configure_xpadding_obfs
+    configure_alpn
   fi
   check_ports
   confirm_overwrite

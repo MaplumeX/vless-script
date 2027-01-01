@@ -39,7 +39,7 @@ Cloudflare 并启用 ECH；VLESS 层固定启用 VLESS Encryption 和 Vision。
 
 1. **两个不同的域名**。建议使用不同的主域名，例如 `a.example.com` 和 `b.example.net`，让外人从证书和
    DNS 上看不出两者有关系。下行域名需要托管在 Cloudflare。
-2. **公网 IPv6**。服务器要有公网 IPv6，并且云安全组对 **IPv4 和 IPv6** 都放行 TCP 80、443。脚本检测
+2. **公网 IPv6**。服务器要有公网 IPv6，并且云安全组对 **IPv4 和 IPv6** 都放行 TCP 80、443（使用 `h3` 时还需放行对应协议栈的 UDP 443）。脚本检测
    不到本机公网 IPv6 时会直接退出。
 3. **DNS**，先全部设为灰云：
    - 上行域名**只配 AAAA**，指向本机 IPv6；
@@ -55,13 +55,14 @@ Cloudflare 并启用 ECH；VLESS 层固定启用 VLESS Encryption 和 Vision。
 ```bash
 sudo bash install.sh --mode hybrid \
   --up-domain up.example.com --down-domain down.example.net \
-  [--cdn-address <IPv4 优选 IP 或优选域名>]
+  [--cdn-address <IPv4 优选 IP 或优选域名>] \
+  [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
 ```
 
 交互模式下在方案菜单中选 3。
 
 - `--cdn`、`--no-ech`、`--vless-enc off` 和 `--xpadding-obfs off` 在这个方案里是固定的，传入会被忽略；
-- `--ech-config` 和 `--fingerprint` 仍然可用（不建议传 `--fingerprint unsafe`）；
+- `--ech-config`、`--fingerprint`、`--alpn`、`--up-alpn` 和 `--down-alpn` 仍然可用（不建议传 `--fingerprint unsafe`）；上下行可分别选择 `h2` / `h3`（例如 `--up-alpn h3 --down-alpn h2`）；
 - `--cdn-address` 不能是 IPv6 地址。
 
 脚本会检查：上行域名应解析到本机 IPv6，且没有 A 记录；下行域名在灰云阶段应解析到本机 IPv4，且没有
@@ -85,7 +86,8 @@ sudo bash install.sh --mode hybrid \
 2. 关闭 **Always Use HTTPS**；
 3. 关闭 **Bot Fight Mode**，或为 XHTTP 路径添加 WAF 跳过规则；
 4. 确认 **Encrypted ClientHello (ECH)** 已打开；
-5. 只保留 A 记录，最后切换为**橙云**。
+5. 若下行启用了 `h3`（`--alpn h3` 或 `--down-alpn h3`），确认 **网络（Network）→ HTTP/3 (with QUIC)** 已打开；
+6. 只保留 A 记录，最后切换为**橙云**。
 
 上行域名始终保持灰云。下行是 GET 流，不需要打开 gRPC。每一项的说明见
 [XHTTP 方案 · 经过 Cloudflare CDN](xhttp.md#进阶经过-cloudflare-cdn)。

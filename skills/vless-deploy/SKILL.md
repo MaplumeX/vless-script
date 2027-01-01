@@ -79,6 +79,11 @@ IPv6）。它固定启用 ECH、VLESS Encryption、Vision 和 Padding 混淆，�
 下行域名只配指向本机 IPv4 的 A，两者都先保持灰云。
 REALITY 方案在 NAT 或多出口环境下，可以额外用 `--address` 指定客户端实际连接的地址。
 
+XHTTP 和 hybrid 方案的 ALPN 默认在上下行都为 `h2`（TCP + TLS），仅通过命令行参数调整：
+`--alpn h2|h3` 同时设置上下行，`--up-alpn h2|h3` 与 `--down-alpn h2|h3` 可分别覆盖上行和下行
+（`--cdn full` 时忽略 `--down-alpn`）。用户要求启用 `h3` 时，要提醒其确认云安全组放行 UDP 443，
+并说明 uTLS 指纹（`--fingerprint`）对 `h3` 连接不生效、部分网络可能对 UDP/QUIC 限速。
+
 客户端 TLS 指纹默认是 `chrome`，这是 Xray 官方推荐的主流做法，一般不用改。用户明确
 希望不用 uTLS 时，XHTTP 方案可以加 `--fingerprint unsafe`（原生 Go TLS）。这时要告诉
 用户：Xray 官方不推荐这样做，非 Xray 内核的客户端也可能不认识这个值，经过 Cloudflare CDN 时
@@ -103,12 +108,12 @@ head -n 1 /etc/caddy/Caddyfile 2>/dev/null      # 已有 Caddy 配置及是否�
 - XHTTP：
   - 用 `getent ahosts <域名>` 对比 `curl -4s https://api.ipify.org` 的结果，确认两个
     域名都已解析到本机（经过 CDN 时可以例外，但要提醒用户证书申请可能失败）；
-  - TCP 80 不能被 Caddy 以外的程序占用；
-  - 提醒用户在云安全组中放行 TCP 80、TCP 443。
+  - TCP 80 不能被 Caddy 以外的程序占用；使用 `h3` 时用 `ss -lunp 'sport = :443'` 确认 UDP 443 未被其他程序占用；
+  - 提醒用户在云安全组中放行 TCP 80、TCP 443（使用 `h3` 时还要放行 UDP 443）。
 - hybrid：除 XHTTP 的检查外，
   - `curl -6s https://api64.ipify.org` 必须返回本机公网 IPv6，否则脚本会退出；
   - `getent ahosts <上行域名>` 只应出现本机 IPv6，`getent ahosts <下行域名>` 只应出现本机 IPv4；
-  - 提醒用户云安全组对 IPv6 也要放行 TCP 80、443。
+  - 提醒用户云安全组对 IPv6 也要放行 TCP 80、443（上行用 `h3` 时还需对 IPv6 放行 UDP 443）。
 - 443 被 Caddy 占用而用户要装 REALITY（即从 XHTTP 或 hybrid 切回 REALITY）：脚本会拒绝执行。
   先征得用户同意，再执行 `systemctl disable --now caddy`，或在 OpenRC 上执行
   `rc-service caddy stop && rc-update del caddy default`。Caddy 上可能还托管着别的站点，
@@ -121,9 +126,12 @@ agent 没有交互终端，必须通过参数把选择全部传进去，否则�
 ```bash
 sudo bash ./install.sh --mode reality --domain <目标域名> [--address <地址>]
 sudo bash ./install.sh --mode xhttp --up-domain <上行域名> --down-domain <下行域名> \
-  [--cdn up [--cdn-address <优选地址>] [--no-ech]] [--vless-enc on|off] [--xpadding-obfs on|off]
-sudo bash ./install.sh --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] [--vless-enc on|off] [--xpadding-obfs on|off]
-sudo bash ./install.sh --mode hybrid --up-domain <上行域名> --down-domain <下行域名> [--cdn-address <IPv4 优选地址>]
+  [--cdn up [--cdn-address <优选地址>] [--no-ech]] [--vless-enc on|off] [--xpadding-obfs on|off] \
+  [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
+sudo bash ./install.sh --mode xhttp --cdn full --domain <域名> [--cdn-address <优选地址>] [--no-ech] \
+  [--vless-enc on|off] [--xpadding-obfs on|off] [--alpn h2|h3] [--up-alpn h2|h3]
+sudo bash ./install.sh --mode hybrid --up-domain <上行域名> --down-domain <下行域名> \
+  [--cdn-address <IPv4 优选地址>] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
 ```
 
 - `--force` 会直接覆盖现有的 Xray 配置，以及不是本脚本生成的 Caddyfile，不保留备份；
@@ -245,6 +253,7 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
    - 启用了 ECH 时（CDN 模式默认启用）：客户端是否支持 ECH；客户端能否访问 DoH 地址（默认
      `dns.alidns.com`）；Cloudflare 的 ECH 开关是否打开。可以删掉链接里的 `ech` 参数对比测试，
      或加 `--no-ech` 重装；
+   - 经过 CDN 的连接启用了 `h3` 时：确认 Cloudflare 的 HTTP/3 (with QUIC) 开关已打开，且优选 IP 支持 UDP 443；
    - 如果用户把模式改成了 `stream-up` 或 `stream-one`：Cloudflare 的 gRPC 开关是否已经打开。
 
 ## 5. 部署后检查与排障
@@ -270,7 +279,8 @@ agent 不需要、也不应该向用户索要 Cloudflare 账号或 API Token。�
     `extra.downloadSettings`；若 Xray 日志报 `invalid padding`（HTTP 400）或会话无法建立，通常是
     客户端内核过老（需 2026-07+）或手动配置漏掉了混淆字段，旧客户端可加 `--xpadding-obfs off` 重装；
     在 mihomo 中手动配置时还要设置 `client-fingerprint`，值与链接里的 `fp` 一致（默认 `chrome`），
-    mihomo 留空时会用原生 Go TLS。
+    mihomo 留空时会用原生 Go TLS；
+  - 启用了 `h3` 时，确认云安全组放行 UDP 443、Caddy 正在监听 UDP 443（`ss -lunp 'sport = :443'`），并排除客户端网络的 UDP/QUIC 限速或阻断。
 - 启用了 VLESS Encryption（链接里有 `encryption=mlkem768…`）的节点连不上时：先确认客户端内核
   足够新，能识别 `encryption=` 和 `flow=xtls-rprx-vision`；旧客户端可以改用 `--vless-enc off` 重装。
 - hybrid 连不上时，除上面几项外：

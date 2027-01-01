@@ -30,7 +30,7 @@ Cloudflare 免费套餐时，可以选 hybrid。
 - 使用 systemd 的 Linux 发行版，或使用 OpenRC 的 Alpine Linux；
 - root 或 sudo 权限，已安装 Bash 和 curl；
 - 服务器能访问 GitHub；
-- 云厂商安全组放行所需端口：REALITY 需要 TCP 443，XHTTP 和 hybrid 需要 TCP 80、443；
+- 云厂商安全组放行所需端口：REALITY 需要 TCP 443，XHTTP 和 hybrid 需要 TCP 80、443（使用 `--alpn h3` / `--up-alpn h3` / `--down-alpn h3` 时还需放行 UDP 443）；
 - 所需端口没有被其他程序占用（XHTTP 和 hybrid 的 80、443 可以是 Caddy）。
 
 依赖通过 `apk`、`apt-get`、`dnf`、`yum` 或 `zypper` 自动安装。
@@ -119,6 +119,9 @@ curl -fsSL "$URL" | sudo bash -s -- --mode hybrid \
 | `--vless-enc` | XHTTP | `on` / `off`，是否启用 VLESS Encryption + Vision；经过 CDN 时默认 `on`，否则默认 `off` |
 | `--xpadding-obfs` | XHTTP | `on` / `off`，是否启用 XHTTP 混淆（Padding 混淆 + Session ID / Seq 移入请求头），默认 `on`；hybrid 固定启用 |
 | `--fingerprint` | 全部 | 客户端 TLS 指纹，默认 `chrome`；`unsafe`（原生 Go TLS）只能用于 XHTTP |
+| `--alpn` | XHTTP、hybrid | 客户端连接的 ALPN（`h2` 或 `h3`，默认 `h2`），同时作用于上行和下行；`h3` 走 QUIC / UDP 443 |
+| `--up-alpn` | XHTTP、hybrid | 仅设置上行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn` |
+| `--down-alpn` | XHTTP、hybrid | 仅设置下行连接的 ALPN（`h2` 或 `h3`），覆盖 `--alpn`；`--cdn full` 时忽略 |
 | `-f, --force` | 全部 | 不询问，直接覆盖已有的 Xray / Caddy 配置 |
 | `-h, --help` | — | 显示帮助 |
 

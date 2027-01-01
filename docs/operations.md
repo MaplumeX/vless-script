@@ -77,6 +77,7 @@ caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
 ```bash
 ss -lntp 'sport = :443'
+ss -lunp 'sport = :443'   # 使用 ALPN h3 时检查 UDP 443
 ss -lntp 'sport = :80'
 ```
 
@@ -104,7 +105,8 @@ XHTTP：
   通常是客户端内核过老（需 2026-07+ Xray 内核），或手动配置时漏掉了 `extra` /
   `downloadSettings.xhttpSettings` 中的混淆字段；旧客户端可以用 `--xpadding-obfs off` 重装；在
   mihomo 中手动配置时，还需要设置 `client-fingerprint` 与链接里的 `fp` 一致；
-- 链接里有 `encryption=mlkem768…` 时，客户端内核是否足够新。旧客户端可以用 `--vless-enc off` 重装。
+- 链接里有 `encryption=mlkem768…` 时，客户端内核是否足够新。旧客户端可以用 `--vless-enc off` 重装；
+- 启用了 `alpn=h3` 时，确认云安全组和本机防火墙已放行 **UDP 443**、Caddy 正在监听 UDP 443（`ss -lunp 'sport = :443'`），且客户端所在网络没有阻断或严重限速 UDP/QUIC。
 
 经过 Cloudflare 时：
 
@@ -112,6 +114,7 @@ XHTTP：
 - Bot Fight Mode 或 WAF 拦截 POST 请求时，会返回 403 或质询页；
 - 经过 CDN 时默认启用 ECH：确认客户端支持 ECH、能访问 DoH 地址（默认 `dns.alidns.com`），并且
   Cloudflare 的 ECH 开关已打开。可以删掉链接里的 `ech` 参数对比测试，或用 `--no-ech` 重装；
+- 经过 CDN 的连接启用了 `h3` 时，确认 Cloudflare 的 **HTTP/3 (with QUIC)** 开关已打开，且使用的优选 IP 支持 UDP 443；
 - 把模式改成 `stream-up` 或 `stream-one` 后，需要打开 Cloudflare 的 gRPC 开关。
 
 hybrid：

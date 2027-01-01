@@ -25,8 +25,8 @@ VLESS + XHTTP + TLS。Caddy 在 443 上用你自己域名的真实证书终止 T
 | 前端 | Caddy 监听 80、443，自动申请证书 |
 | 回源 | `127.0.0.1:30001`，h2c，`flush_interval -1` |
 | 来源地址 | 信任 Caddy 转发的 `X-Forwarded-For`（`sockopt.trustedXForwardedFor`），Xray 日志记录客户端的真实地址；经过 Cloudflare 时记录的是 Cloudflare 节点的地址 |
-| 上行 | 上行域名，ALPN `h2` |
-| 下行 | 下行域名（`extra.downloadSettings`），ALPN `h2`；全程 CDN 时与上行同一个域名 |
+| 上行 | 上行域名，ALPN 默认 `h2`（可用 `--alpn` / `--up-alpn` 改为 `h3`） |
+| 下行 | 下行域名（`extra.downloadSettings`），ALPN 默认 `h2`（可用 `--alpn` / `--down-alpn` 改为 `h3`）；全程 CDN 时与上行同一个域名 |
 | CDN | 可选，`--cdn up` 或 `--cdn full`（仅 Cloudflare），默认启用 ECH（可用 `--no-ech` 关闭） |
 | Padding / 元数据混淆 | 默认启用（`xPaddingObfsMode: true`、`tokenish`、`sessionIDPlacement`、`seqPlacement` 均走每次安装随机生成的自定义请求头）；可用 `--xpadding-obfs off` 关闭 |
 | VLESS 层 | 经过 CDN 时默认启用 VLESS Encryption + Vision，否则默认 `none`；可用 `--vless-enc on/off` 修改 |
@@ -43,7 +43,7 @@ Caddy 的安装来源：Debian / Ubuntu 用官方 apt 源，Fedora / RHEL 用官
 准备两个不同的域名，可以是同一主域名下的两个子域名，例如 `up.example.com` 和
 `down.example.com`；全程走 CDN 时只需要一个。为它们添加 A / AAAA 记录，指向服务器。
 
-Caddy 需要通过 80 或 443 完成 ACME 验证，所以要在云安全组中放行 TCP 80、TCP 443（UDP 443 可选）。
+Caddy 需要通过 80 或 443 完成 ACME 验证，所以要在云安全组中放行 TCP 80、TCP 443（使用 `h3` 时必须同时放行 UDP 443，否则可选）。
 TCP 80、443 不能被 Caddy 以外的程序占用；Xray 正占用 443（例如原来装的是 REALITY）时，脚本会
 自动把它改为只监听本地端口。
 
@@ -133,6 +133,7 @@ down.example.com.  AAAA  2001:db8::10
    - 关闭 **Always Use HTTPS**，让证书续期的 HTTP-01 验证请求能到达源站；
    - 关闭 **Bot Fight Mode**，或为 XHTTP 路径添加 WAF 跳过规则；
    - 启用 ECH 时，确认 **SSL/TLS → 边缘证书 → Encrypted ClientHello (ECH)** 已打开（免费套餐默认打开）；
+   - 若经过 CDN 的连接启用了 `h3`，确认 **网络（Network）→ HTTP/3 (with QUIC)** 已打开（免费套餐默认打开），且优选 IP 支持 UDP 443；
    - 可选：打开 **gRPC** 后，`--cdn up` 的上行 CDN 链接可以把 `mode=packet-up` 改为 `mode=stream-up`，
      全程 CDN 链接可以尝试改为 `mode=stream-one`。
 4. 把经过 CDN 的域名切换为**橙云**。`--cdn up` 时下行域名保持灰云。
@@ -252,3 +253,10 @@ chmod -R u=rwX,go=rX /var/www/up.example.com /var/www/down.example.com
 强度，也不会跳过证书校验，只是 ClientHello 会呈现 Go 程序的特征，不再模仿浏览器。Xray 官方不推荐
 这样做，非 Xray 内核的客户端也可能不认识这个值；**经过 Cloudflare CDN 时更不建议使用 `unsafe`**，
 容易触发 CDN 的异常客户端检测。
+
+ALPN 默认在上下行都使用 `h2`（HTTP/2 over TCP）。需要尝试 HTTP/3（QUIC over UDP 443）时，可以通过命令行参数指定：
+
+- `--alpn h3`：上下行同时改为 `h3`；
+- `--up-alpn h2|h3`、`--down-alpn h2|h3`：分别覆盖上行和下行的 ALPN（例如 `--cdn up --up-alpn h2 --down-alpn h3`）。`--cdn full` 不使用独立下行连接，传入 `--down-alpn` 会被忽略。
+
+使用 `h3` 时需要注意：服务端云安全组必须放行 **UDP 443**（Caddy 默认开启 HTTP/3，脚本也会检查并放行本机防火墙的 UDP 443）；Xray 走 `h3` 时 uTLS 指纹（`--fingerprint`）不生效；部分运营商或企业网络可能对 UDP / QUIC 限速或阻断。
