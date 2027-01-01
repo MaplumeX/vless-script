@@ -890,7 +890,7 @@ reality_inbounds_json() {
       "tag": "reality-fallback",
       "listen": "127.0.0.1",
       "port": 4431,
-      "protocol": "dokodemo-door",
+      "protocol": "tunnel",
       "settings": {
         "address": "${reality_domain}",
         "port": 443,
@@ -1040,7 +1040,15 @@ ${inbounds}
     },
     {
       "tag": "block",
-      "protocol": "blackhole"
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "delay": 0
+          }
+        ]
+      }
     }
   ],
   "routing": {
