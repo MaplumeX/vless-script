@@ -22,6 +22,12 @@ readonly REALM_BIN="/usr/local/bin/realm"
 readonly REALM_DIR="/etc/realm"
 readonly REALM_FILE="${REALM_DIR}/config.toml"
 readonly REALM_MARK="# Managed by vless-reality install.sh"
+readonly STATE_FILE_XRAY="${CONFIG_DIR}/.install-state"
+readonly STATE_FILE_REALM="${REALM_DIR}/.install-state"
+# 客户端契约版本号：仅当修改了对应生成算法/协议字段且希望老节点在 --update 时同步切换才 +1。
+readonly XHTTP_PATH_REV="1"
+readonly XHTTP_OBFS_REV="1"
+readonly VLESS_ENC_REV="1"
 readonly REALM_RELEASE_BASE="https://github.com/zhboner/realm/releases/latest/download"
 readonly SCRIPT_RAW_URL="https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh"
 readonly SITE_ROOT="/var/www"
@@ -111,6 +117,64 @@ skip_https_check="false"
 check_only="false"
 json_output="false"
 json_emitted="false"
+update_mode="false"
+upgrade_binaries="false"
+keep_credentials="false"
+keep_credentials_cli="false"
+rotate_credentials="false"
+
+# 更新模式：已保存的拓扑状态与当前 config.json 凭据快照
+state_file_loaded=""
+state_format=""
+state_mode=""
+state_reality_domain=""
+state_server_address=""
+state_cdn_mode=""
+state_up_domain=""
+state_down_domain=""
+state_down_reality=""
+state_up_relay=""
+state_down_relay=""
+state_origin_address=""
+state_cdn_address=""
+state_ech=""
+state_ech_config=""
+state_vless_enc=""
+state_xpadding_obfs=""
+state_alpn=""
+state_up_alpn=""
+state_down_alpn=""
+state_fingerprint=""
+state_relay_remote=""
+state_relay_remote_port=""
+state_relay_domain=""
+state_relay_no_http=""
+state_relay_udp=""
+state_xhttp_path_rev=""
+state_xhttp_obfs_rev=""
+state_vless_enc_rev=""
+
+cfg_inspected="false"
+cfg_uuid=""
+cfg_vless_flow=""
+cfg_private_key=""
+cfg_short_id=""
+cfg_reality_sni=""
+cfg_vless_decryption=""
+cfg_xhttp_path=""
+cfg_xpadding_obfs_mode=""
+cfg_xpadding_header=""
+cfg_xsession_header=""
+cfg_xseq_header=""
+
+regen_uuid="true"
+regen_reality="true"
+regen_xhttp_path="true"
+regen_xpadding_headers="true"
+regen_vless_enc="true"
+client_changed="false"
+client_changes=()
+client_changes_planned="false"
 
 # 预检与结果状态
 apt_updated="false"
@@ -156,6 +220,7 @@ caddy_tmp_dir=""
 caddy_unit_tmp=""
 haproxy_tmp_dir=""
 realm_tmp_dir=""
+state_tmp=""
 
 cleanup() {
   [[ -z "${installer_tmp}" ]] || rm -f -- "${installer_tmp}"
@@ -166,6 +231,7 @@ cleanup() {
   [[ -z "${caddy_unit_tmp}" ]] || rm -f -- "${caddy_unit_tmp}"
   [[ -z "${haproxy_tmp_dir}" ]] || rm -rf -- "${haproxy_tmp_dir}"
   [[ -z "${realm_tmp_dir}" ]] || rm -rf -- "${realm_tmp_dir}"
+  [[ -z "${state_tmp}" ]] || rm -f -- "${state_tmp}"
 }
 trap cleanup EXIT
 
@@ -220,6 +286,8 @@ json_string_array() {
 current_action() {
   if [[ "$check_only" == "true" ]]; then
     printf 'check'
+  elif [[ "$update_mode" == "true" ]]; then
+    printf 'update'
   else
     printf 'install'
   fi
@@ -293,6 +361,7 @@ usage() {
                        [--domain up.example.com] [--udp] [--skip-https-check] [--force-realm]
   sudo bash install.sh --non-interactive --mode relay --remote 203.0.113.10 --remote-port 10443
                        --no-http [--force-realm]
+  sudo bash install.sh --update [--upgrade] [--rotate] [--check] [--json] [覆盖参数...]
   sudo bash install.sh --check --non-interactive [--json] --mode <reality|xhttp|hybrid|relay> ...
 
 参数：
@@ -367,6 +436,14 @@ usage() {
                        自动启用 --non-interactive（适合脚本或 AI agent）
       --skip-https-check
                        跳过安装完成后等待 HTTPS 证书就绪的检查（适用于 xhttp / hybrid / 带 --domain 的 relay）
+      --update         同步最新配置模板到已部署节点：读取上次部署状态并默认保留现有凭据，
+                       仅同步配置模板（默认不升级程序）。无破坏性变更时旧 vless:// 链接继续有效；
+                       若客户端算法版本升级或传入变更参数，仅重建受影响部分并重新输出 vless:// 链接
+      --upgrade        仅与 --update 搭配使用：同步配置模板的同时升级 Xray 与路由数据（relay 模式升级 realm）
+      --keep-credentials
+                       常规重装时从已有 Xray 配置中保留兼容凭据（UUID、REALITY 密钥、VLESS Encryption、
+                       XHTTP 路径与混淆头），可用于为旧版部署补建状态文件；不适用于 relay 模式
+      --rotate         仅与 --update 搭配使用：强制轮换全部客户端凭据（UUID、密钥、路径与混淆头）并输出新链接
   -h, --help           显示帮助
 
 交互与非交互说明：
@@ -565,6 +642,23 @@ while (($# > 0)); do
     --skip-https-check)
       skip_https_check="true"
       skip_https_check_cli="true"
+      shift
+      ;;
+    --update)
+      update_mode="true"
+      shift
+      ;;
+    --upgrade)
+      upgrade_binaries="true"
+      shift
+      ;;
+    --keep-credentials)
+      keep_credentials="true"
+      keep_credentials_cli="true"
+      shift
+      ;;
+    --rotate)
+      rotate_credentials="true"
       shift
       ;;
     -h | --help)
@@ -870,52 +964,203 @@ detect_init_system() {
   info "检测到服务管理器：${init_system}"
 }
 
-select_mode() {
-  local choice=""
+state_file_path() {
+  if [[ "$mode" == "relay" ]]; then
+    printf '%s' "$STATE_FILE_REALM"
+  else
+    printf '%s' "$STATE_FILE_XRAY"
+  fi
+}
 
+has_any_state_file() {
+  [[ -s "$STATE_FILE_XRAY" || -s "$STATE_FILE_REALM" ]]
+}
+
+detect_existing_state_file() {
+  local has_xray="false" has_realm="false"
+
+  [[ ! -s "$STATE_FILE_XRAY" ]] || has_xray="true"
+  [[ ! -s "$STATE_FILE_REALM" ]] || has_realm="true"
+
+  if [[ "$mode_cli" == "true" ]]; then
+    if [[ "$mode" == "relay" ]]; then
+      [[ "$has_realm" == "true" ]] || die "未找到 relay 部署状态文件（${STATE_FILE_REALM}）；请先用常规命令重跑一次 relay 安装以生成状态文件。"
+      printf '%s' "$STATE_FILE_REALM"
+      return 0
+    fi
+    [[ "$has_xray" == "true" ]] || die "未找到部署状态文件（${STATE_FILE_XRAY}）；若是旧版脚本安装的节点，请先带原安装参数加 --keep-credentials 运行一次以保留现有凭据并生成状态文件。"
+    printf '%s' "$STATE_FILE_XRAY"
+    return 0
+  fi
+
+  if [[ "$has_xray" == "true" && "$has_realm" != "true" ]]; then
+    printf '%s' "$STATE_FILE_XRAY"
+    return 0
+  fi
+  if [[ "$has_realm" == "true" && "$has_xray" != "true" ]]; then
+    printf '%s' "$STATE_FILE_REALM"
+    return 0
+  fi
+  if [[ "$has_xray" == "true" && "$has_realm" == "true" ]]; then
+    if [[ -s "$CONFIG_FILE" && ! -s "$REALM_FILE" ]]; then
+      printf '%s' "$STATE_FILE_XRAY"
+      return 0
+    fi
+    if [[ -s "$REALM_FILE" && ! -s "$CONFIG_FILE" ]]; then
+      printf '%s' "$STATE_FILE_REALM"
+      return 0
+    fi
+    die "同时检测到 Xray 与 realm 的部署状态文件，请使用 --mode 指定要更新的方案。"
+  fi
+
+  die "未找到部署状态文件（${STATE_FILE_XRAY} 或 ${STATE_FILE_REALM}）；若是旧版脚本安装的节点，请先带原安装参数加 --keep-credentials 运行一次以保留现有凭据并生成状态文件。"
+}
+
+read_install_state() {
+  local path="$1" line key val
+
+  state_file_loaded="$path"
+  state_format=""
+  state_mode=""
+  state_reality_domain=""
+  state_server_address=""
+  state_cdn_mode=""
+  state_up_domain=""
+  state_down_domain=""
+  state_down_reality=""
+  state_up_relay=""
+  state_down_relay=""
+  state_origin_address=""
+  state_cdn_address=""
+  state_ech=""
+  state_ech_config=""
+  state_vless_enc=""
+  state_xpadding_obfs=""
+  state_alpn=""
+  state_up_alpn=""
+  state_down_alpn=""
+  state_fingerprint=""
+  state_relay_remote=""
+  state_relay_remote_port=""
+  state_relay_domain=""
+  state_relay_no_http=""
+  state_relay_udp=""
+  state_xhttp_path_rev=""
+  state_xhttp_obfs_rev=""
+  state_vless_enc_rev=""
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      state_format) state_format="$val" ;;
+      mode) state_mode="$val" ;;
+      reality_domain) state_reality_domain="$val" ;;
+      server_address) state_server_address="$val" ;;
+      cdn_mode) state_cdn_mode="$val" ;;
+      up_domain) state_up_domain="$val" ;;
+      down_domain) state_down_domain="$val" ;;
+      down_reality) state_down_reality="$val" ;;
+      up_relay) state_up_relay="$val" ;;
+      down_relay) state_down_relay="$val" ;;
+      origin_address) state_origin_address="$val" ;;
+      cdn_address) state_cdn_address="$val" ;;
+      ech) state_ech="$val" ;;
+      ech_config) state_ech_config="$val" ;;
+      vless_enc) state_vless_enc="$val" ;;
+      xpadding_obfs) state_xpadding_obfs="$val" ;;
+      alpn) state_alpn="$val" ;;
+      up_alpn) state_up_alpn="$val" ;;
+      down_alpn) state_down_alpn="$val" ;;
+      fingerprint) state_fingerprint="$val" ;;
+      relay_remote) state_relay_remote="$val" ;;
+      relay_remote_port) state_relay_remote_port="$val" ;;
+      relay_domain) state_relay_domain="$val" ;;
+      relay_no_http) state_relay_no_http="$val" ;;
+      relay_udp) state_relay_udp="$val" ;;
+      xhttp_path_rev) state_xhttp_path_rev="$val" ;;
+      xhttp_obfs_rev) state_xhttp_obfs_rev="$val" ;;
+      vless_enc_rev) state_vless_enc_rev="$val" ;;
+    esac
+  done <"$path"
+
+  case "$state_mode" in
+    reality | xhttp | hybrid | relay) ;;
+    *) die "部署状态文件损坏或缺少有效 mode：${path}" ;;
+  esac
+}
+
+write_install_state() {
+  local target target_dir
+  target="$(state_file_path)"
+  target_dir="$(dirname "$target")"
+
+  install -d -m 0755 "$target_dir"
+  state_tmp="$(mktemp /tmp/vless-state.XXXXXX)"
+  {
+    printf '# Managed by vless-reality install.sh (non-secret deployment state)\n'
+    printf 'state_format=1\n'
+    printf 'mode=%s\n' "$mode"
+    if [[ "$mode" == "relay" ]]; then
+      printf 'relay_remote=%s\n' "$relay_remote"
+      printf 'relay_remote_port=%s\n' "$relay_remote_port"
+      printf 'relay_domain=%s\n' "$relay_domain"
+      printf 'relay_no_http=%s\n' "$relay_no_http"
+      printf 'relay_udp=%s\n' "$relay_udp"
+    elif [[ "$mode" == "reality" ]]; then
+      printf 'reality_domain=%s\n' "$reality_domain"
+      printf 'server_address=%s\n' "$server_address"
+      printf 'fingerprint=%s\n' "$fingerprint"
+    else
+      printf 'cdn_mode=%s\n' "$cdn_mode"
+      printf 'up_domain=%s\n' "$up_domain"
+      printf 'down_domain=%s\n' "$down_domain"
+      printf 'down_reality=%s\n' "$down_reality"
+      printf 'up_relay=%s\n' "$up_relay"
+      printf 'down_relay=%s\n' "$down_relay"
+      printf 'origin_address=%s\n' "$origin_address"
+      printf 'server_address=%s\n' "$(uses_down_reality && printf '%s' "$server_address" || true)"
+      printf 'cdn_address=%s\n' "$cdn_address"
+      printf 'ech=%s\n' "${ech:-false}"
+      printf 'ech_config=%s\n' "$ech_config"
+      printf 'vless_enc=%s\n' "$vless_enc"
+      printf 'xpadding_obfs=%s\n' "$xpadding_obfs"
+      printf 'up_alpn=%s\n' "$up_alpn"
+      printf 'down_alpn=%s\n' "$down_alpn"
+      printf 'fingerprint=%s\n' "$fingerprint"
+      printf 'xhttp_path_rev=%s\n' "$XHTTP_PATH_REV"
+      printf 'xhttp_obfs_rev=%s\n' "$XHTTP_OBFS_REV"
+      printf 'vless_enc_rev=%s\n' "$VLESS_ENC_REV"
+    fi
+  } >"$state_tmp"
+  install -m 0600 "$state_tmp" "$target"
+}
+
+validate_update_flags() {
   if [[ "$ech_on_cli" == "true" && "$ech_off_cli" == "true" ]]; then
     die "--ech 与 --no-ech 不能同时使用。"
   fi
   if [[ "$ech_off_cli" == "true" && "$ech_config_set" == "true" ]]; then
     die "--no-ech 与 --ech-config 不能同时使用。"
   fi
-
-  if [[ -n "$mode" ]]; then
-    case "$mode" in
-      reality | xhttp | hybrid | relay) ;;
-      *) die "未知安装方案：${mode}（可选 reality、xhttp、hybrid 或 relay）" ;;
-    esac
-  elif [[ "$relay_remote_cli" == "true" || "$relay_remote_port_cli" == "true" || "$relay_no_http_cli" == "true" || "$relay_udp_cli" == "true" ]]; then
-    mode="relay"
-  elif [[ "$cdn_mode_cli" == "true" || "$up_domain_cli" == "true" || "$down_domain_cli" == "true" || "$down_reality_cli" == "true" || "$up_relay_cli" == "true" || "$down_relay_cli" == "true" || "$origin_address_cli" == "true" ]]; then
-    mode="xhttp"
-  elif [[ "$domain_cli" == "true" ]]; then
-    mode="reality"
-  else
-    require_tty_or_die "请使用 --mode 指定安装方案。"
-    cat >/dev/tty <<'EOF'
-
-请选择安装方案：
-  1. VLESS + REALITY + Vision（Xray 直接监听 443，借用目标站点的 TLS）
-  2. VLESS + XHTTP + TLS（Caddy 前置终止 TLS；可上下行分离、可过 Cloudflare CDN，
-     下行可选 REALITY，可配合多台 VPS 的 realm 端口转发）
-  3. VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，下行 IPv4 经 Cloudflare + ECH
-     （需要两个域名和本机公网 IPv6）
-  4. 转发机模式（安装 realm 将 443/80 端口转发到另一台 XHTTP 落地机隔离端口）
-
-EOF
-    while [[ -z "$mode" ]]; do
-      prompt_read choice "请输入数字 [1-4]: "
-      case "$choice" in
-        1) mode="reality" ;;
-        2) mode="xhttp" ;;
-        3) mode="hybrid" ;;
-        4) mode="relay" ;;
-        *) warn "请输入 1、2、3 或 4。" ;;
-      esac
-    done
+  if [[ "$upgrade_binaries" == "true" && "$update_mode" != "true" ]]; then
+    die "--upgrade 仅在与 --update 一起使用时有效。"
   fi
+  if [[ "$rotate_credentials" == "true" && "$update_mode" != "true" ]]; then
+    die "--rotate 仅在与 --update 一起使用时有效（全新安装默认会生成新凭据）。"
+  fi
+  if [[ "$keep_credentials_cli" == "true" && "$rotate_credentials" == "true" ]]; then
+    die "--keep-credentials 与 --rotate 不能同时使用。"
+  fi
+  if [[ "$update_mode" == "true" && "$rotate_credentials" != "true" ]]; then
+    keep_credentials="true"
+  fi
+}
 
+validate_mode_cli_flags() {
   # 严格校验与当前方案冲突的显式 CLI 参数，绝不静默忽略。
   if [[ "$mode" == "reality" ]]; then
     local -a bad_flags=()
@@ -963,6 +1208,8 @@ EOF
     [[ "$alpn_cli" != "true" ]] || bad_flags+=(--alpn)
     [[ "$up_alpn_cli" != "true" ]] || bad_flags+=(--up-alpn)
     [[ "$down_alpn_cli" != "true" ]] || bad_flags+=(--down-alpn)
+    [[ "$keep_credentials_cli" != "true" ]] || bad_flags+=(--keep-credentials)
+    [[ "$rotate_credentials" != "true" ]] || bad_flags+=(--rotate)
     if ((${#bad_flags[@]} > 0)); then
       die "relay 方案不接受以下参数：${bad_flags[*]}"
     fi
@@ -1027,7 +1274,303 @@ EOF
     fi
     [[ "$ech_config_set" != "true" ]] || ech="true"
   fi
+}
 
+load_and_merge_update_state() {
+  local sf
+
+  sf="$(detect_existing_state_file)"
+  read_install_state "$sf"
+
+  if [[ "$mode_cli" == "true" && "$mode" != "$state_mode" ]]; then
+    die "无法在 --update 中切换方案（当前节点为 ${state_mode}，传入了 ${mode}）；切换方案请直接重新运行安装脚本（可加 --keep-credentials 保留兼容凭据）。"
+  fi
+  mode="$state_mode"
+  validate_mode_cli_flags
+  info "更新模式：读取状态文件 ${sf}（方案：${mode}）"
+
+  if [[ "$mode" == "relay" ]]; then
+    [[ "$relay_remote_cli" == "true" ]] || relay_remote="$state_relay_remote"
+    [[ "$relay_remote_port_cli" == "true" ]] || relay_remote_port="$state_relay_remote_port"
+    if [[ "$relay_no_http_cli" == "true" && "$relay_no_http" == "true" ]]; then
+      relay_domain=""
+      relay_udp="false"
+    elif [[ "$domain_cli" == "true" ]]; then
+      relay_domain="$(normalize_domain "$reality_domain")"
+      reality_domain=""
+      relay_no_http="false"
+      [[ "$relay_udp_cli" == "true" ]] || relay_udp="${state_relay_udp:-false}"
+    elif [[ "$relay_udp_cli" == "true" ]]; then
+      relay_no_http="false"
+      relay_domain="$state_relay_domain"
+    else
+      relay_no_http="${state_relay_no_http:-false}"
+      relay_udp="${state_relay_udp:-false}"
+      relay_domain="$state_relay_domain"
+    fi
+    [[ -n "$relay_remote" ]] || die "状态文件缺少 remote 配置：${sf}"
+    [[ -n "$relay_remote_port" ]] || die "状态文件缺少 remote_port 配置：${sf}"
+    return 0
+  fi
+
+  [[ -s "$CONFIG_FILE" ]] || die "未找到现有 Xray 配置文件（${CONFIG_FILE}），无法执行 --update。"
+
+  if [[ "$mode" == "reality" ]]; then
+    if [[ "$domain_cli" == "true" ]]; then
+      reality_domain="$(normalize_domain "$reality_domain")"
+    else
+      reality_domain="$(normalize_domain "$state_reality_domain")"
+    fi
+    validate_domain "$reality_domain" || die "REALITY 域名格式不正确：${reality_domain}"
+    [[ "$address_cli" == "true" ]] || server_address="$state_server_address"
+    [[ "$fingerprint_set" == "true" ]] || fingerprint="${state_fingerprint:-chrome}"
+    validate_fingerprint
+    return 0
+  fi
+
+  # xhttp / hybrid
+  if [[ "$mode" == "hybrid" ]]; then
+    cdn_mode="down"
+    ech="true"
+    vless_enc="on"
+    xpadding_obfs="on"
+  else
+    [[ "$cdn_mode_cli" == "true" ]] || cdn_mode="${state_cdn_mode:-none}"
+    case "$cdn_mode" in
+      none | up | full) ;;
+      *) die "--cdn 只接受 none、up 或 full：${cdn_mode}" ;;
+    esac
+  fi
+
+  if [[ "$cdn_mode" == "full" ]]; then
+    local -a bad_full=()
+    [[ "$down_domain_cli" != "true" ]] || bad_full+=(--down-domain)
+    [[ "$down_reality_cli" != "true" ]] || bad_full+=(--down-reality)
+    [[ "$down_relay_cli" != "true" ]] || bad_full+=(--down-relay)
+    [[ "$down_alpn_cli" != "true" ]] || bad_full+=(--down-alpn)
+    [[ "$address_cli" != "true" ]] || bad_full+=(--address)
+    if ((${#bad_full[@]} > 0)); then
+      die "--cdn full 不接受：${bad_full[*]}"
+    fi
+    if [[ "$domain_cli" == "true" && "$up_domain_cli" == "true" ]]; then
+      local norm_d norm_u
+      norm_d="$(normalize_domain "$reality_domain")"
+      norm_u="$(normalize_domain "$up_domain")"
+      [[ "$norm_d" == "$norm_u" ]] || die "全程 CDN 只使用一个域名，--domain 与 --up-domain 不能不同。"
+    fi
+    if [[ "$up_domain_cli" == "true" ]]; then
+      up_domain="$(normalize_domain "$up_domain")"
+    elif [[ "$domain_cli" == "true" ]]; then
+      up_domain="$(normalize_domain "$reality_domain")"
+    else
+      up_domain="$(normalize_domain "$state_up_domain")"
+    fi
+    reality_domain=""
+    down_domain=""
+    down_reality=""
+    down_relay=""
+    server_address=""
+    validate_domain "$up_domain" || die "域名格式不正确：${up_domain}"
+    site_domains=("$up_domain")
+  else
+    [[ "$domain_cli" != "true" ]] || die "xhttp（--cdn ${cdn_mode}）请使用 --up-domain / --down-domain，不要传 --domain。"
+    if [[ "$up_domain_cli" == "true" ]]; then
+      up_domain="$(normalize_domain "$up_domain")"
+    else
+      up_domain="$(normalize_domain "$state_up_domain")"
+    fi
+    validate_domain "$up_domain" || die "上行域名格式不正确：${up_domain}"
+
+    if [[ "$mode" == "hybrid" ]]; then
+      if [[ "$down_domain_cli" == "true" ]]; then
+        down_domain="$(normalize_domain "$down_domain")"
+      else
+        down_domain="$(normalize_domain "$state_down_domain")"
+      fi
+      validate_domain "$down_domain" || die "下行域名格式不正确：${down_domain}"
+      [[ "$down_domain" != "$up_domain" ]] || die "上行域名与下行域名不能相同：${up_domain}"
+      down_reality=""
+      site_domains=("$up_domain" "$down_domain")
+    elif [[ "$down_reality_cli" == "true" ]]; then
+      down_reality="$(normalize_domain "$down_reality")"
+      validate_domain "$down_reality" || die "下行 REALITY 目标域名格式不正确：${down_reality}"
+      [[ "$down_reality" != "$up_domain" ]] || die "下行 REALITY 目标域名不能与上行域名相同：${up_domain}"
+      down_domain=""
+      site_domains=("$up_domain")
+    elif [[ "$down_domain_cli" == "true" ]]; then
+      down_domain="$(normalize_domain "$down_domain")"
+      validate_domain "$down_domain" || die "下行域名格式不正确：${down_domain}"
+      [[ "$down_domain" != "$up_domain" ]] || die "上行域名与下行域名不能相同：${up_domain}"
+      down_reality=""
+      server_address=""
+      site_domains=("$up_domain" "$down_domain")
+    elif [[ -n "$state_down_reality" ]]; then
+      down_reality="$(normalize_domain "$state_down_reality")"
+      validate_domain "$down_reality" || die "状态文件中的下行 REALITY 目标域名格式不正确：${down_reality}"
+      [[ "$down_reality" != "$up_domain" ]] || die "下行 REALITY 目标域名不能与上行域名相同：${up_domain}"
+      down_domain=""
+      site_domains=("$up_domain")
+    elif [[ -n "$state_down_domain" ]]; then
+      down_domain="$(normalize_domain "$state_down_domain")"
+      validate_domain "$down_domain" || die "状态文件中的下行域名格式不正确：${down_domain}"
+      [[ "$down_domain" != "$up_domain" ]] || die "上行域名与下行域名不能相同：${up_domain}"
+      down_reality=""
+      site_domains=("$up_domain" "$down_domain")
+    else
+      die "切换到 --cdn ${cdn_mode} 时，请同时指定 --down-domain 或 --down-reality。"
+    fi
+  fi
+
+  if [[ "$mode" == "xhttp" ]]; then
+    [[ "$up_relay_cli" == "true" ]] || up_relay="$state_up_relay"
+    if [[ "$cdn_mode" != "full" ]]; then
+      [[ "$down_relay_cli" == "true" ]] || down_relay="$state_down_relay"
+    fi
+    [[ "$origin_address_cli" == "true" ]] || origin_address="$state_origin_address"
+    if [[ -n "$up_relay" ]]; then
+      up_relay="${up_relay%.}"
+      validate_address "$up_relay" || die "--up-relay 地址格式不正确：${up_relay}"
+    fi
+    if [[ -n "$down_relay" ]]; then
+      down_relay="${down_relay%.}"
+      validate_address "$down_relay" || die "--down-relay 地址格式不正确：${down_relay}"
+    fi
+    if uses_down_reality; then
+      if [[ "$address_cli" != "true" ]] && ! uses_down_relay; then
+        server_address="$state_server_address"
+      fi
+    else
+      [[ "$address_cli" != "true" ]] || die "xhttp 方案仅在使用本机 --down-reality 时接受 --address。"
+      server_address=""
+    fi
+
+    if [[ "$cdn_mode" == "none" ]]; then
+      [[ "$cdn_address_cli" != "true" ]] || die "--cdn none 时不接受 --cdn-address。"
+      [[ "$ech_on_cli" != "true" && "$ech_off_cli" != "true" && "$ech_config_set" != "true" ]] || die "--cdn none 时不接受 ECH 参数。"
+      cdn_address=""
+      ech="false"
+      ech_config="$DEFAULT_ECH_CONFIG"
+    else
+      [[ "$cdn_address_cli" == "true" ]] || cdn_address="$state_cdn_address"
+      cdn_address="${cdn_address%.}"
+      [[ -z "$cdn_address" ]] || validate_address "$cdn_address" || die "优选地址格式不正确：${cdn_address}"
+      if [[ "$ech_on_cli" != "true" && "$ech_off_cli" != "true" && "$ech_config_set" != "true" ]]; then
+        if [[ "$state_cdn_mode" == "none" ]]; then
+          ech="true"
+        else
+          ech="${state_ech:-true}"
+        fi
+      fi
+      [[ "$ech_config_set" == "true" ]] || ech_config="${state_ech_config:-$DEFAULT_ECH_CONFIG}"
+    fi
+
+    [[ "$vless_enc_cli" == "true" ]] || vless_enc="${state_vless_enc:-off}"
+    [[ "$xpadding_obfs_cli" == "true" ]] || xpadding_obfs="${state_xpadding_obfs:-on}"
+    prompt_vless_enc
+    configure_xpadding_obfs
+  else
+    [[ "$cdn_address_cli" == "true" ]] || cdn_address="$state_cdn_address"
+    cdn_address="${cdn_address%.}"
+    if [[ -n "$cdn_address" ]]; then
+      validate_address "$cdn_address" || die "优选地址格式不正确：${cdn_address}"
+      [[ "$cdn_address" != *:* ]] || die "hybrid 方案的下行固定经 IPv4 连接 Cloudflare，--cdn-address 不能是 IPv6 地址。"
+    fi
+    [[ "$ech_config_set" == "true" ]] || ech_config="${state_ech_config:-$DEFAULT_ECH_CONFIG}"
+  fi
+
+  [[ "$fingerprint_set" == "true" ]] || fingerprint="${state_fingerprint:-chrome}"
+  validate_fingerprint
+
+  # ALPN 合并：命令行显式参数优先，否则沿用上次状态（切换到 HAProxy/REALITY 时自动收敛到合法值）。
+  if [[ "$alpn_cli" != "true" ]]; then
+    if [[ "$up_alpn_cli" != "true" ]]; then
+      up_alpn="$state_up_alpn"
+      if uses_down_reality && uses_haproxy; then
+        up_alpn="h2"
+      fi
+    fi
+    if [[ "$down_alpn_cli" != "true" ]]; then
+      if [[ "$cdn_mode" == "full" ]]; then
+        down_alpn=""
+      elif uses_down_reality; then
+        down_alpn="h2"
+      else
+        down_alpn="$state_down_alpn"
+      fi
+    fi
+  fi
+  configure_alpn
+}
+
+select_mode() {
+  local choice="" has_state="false"
+
+  validate_update_flags
+  if [[ "$update_mode" == "true" ]]; then
+    load_and_merge_update_state
+    return 0
+  fi
+
+  if [[ -n "$mode" ]]; then
+    case "$mode" in
+      reality | xhttp | hybrid | relay) ;;
+      *) die "未知安装方案：${mode}（可选 reality、xhttp、hybrid 或 relay）" ;;
+    esac
+  elif [[ "$relay_remote_cli" == "true" || "$relay_remote_port_cli" == "true" || "$relay_no_http_cli" == "true" || "$relay_udp_cli" == "true" ]]; then
+    mode="relay"
+  elif [[ "$cdn_mode_cli" == "true" || "$up_domain_cli" == "true" || "$down_domain_cli" == "true" || "$down_reality_cli" == "true" || "$up_relay_cli" == "true" || "$down_relay_cli" == "true" || "$origin_address_cli" == "true" ]]; then
+    mode="xhttp"
+  elif [[ "$domain_cli" == "true" ]]; then
+    mode="reality"
+  else
+    require_tty_or_die "请使用 --mode 指定安装方案。"
+    ! has_any_state_file || has_state="true"
+    cat >/dev/tty <<'EOF'
+
+请选择安装方案：
+  1. VLESS + REALITY + Vision（Xray 直接监听 443，借用目标站点的 TLS）
+  2. VLESS + XHTTP + TLS（Caddy 前置终止 TLS；可上下行分离、可过 Cloudflare CDN，
+     下行可选 REALITY，可配合多台 VPS 的 realm 端口转发）
+  3. VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，下行 IPv4 经 Cloudflare + ECH
+     （需要两个域名和本机公网 IPv6）
+  4. 转发机模式（安装 realm 将 443/80 端口转发到另一台 XHTTP 落地机隔离端口）
+EOF
+    if [[ "$has_state" == "true" ]]; then
+      printf '  5. 同步/更新当前已部署节点的配置模板（保留现有凭据，不升级程序）\n' >/dev/tty
+    fi
+    printf '\n' >/dev/tty
+    while [[ -z "$mode" ]]; do
+      if [[ "$has_state" == "true" ]]; then
+        prompt_read choice "请输入数字 [1-5]: "
+      else
+        prompt_read choice "请输入数字 [1-4]: "
+      fi
+      case "$choice" in
+        1) mode="reality" ;;
+        2) mode="xhttp" ;;
+        3) mode="hybrid" ;;
+        4) mode="relay" ;;
+        5)
+          if [[ "$has_state" == "true" ]]; then
+            update_mode="true"
+            keep_credentials="true"
+            load_and_merge_update_state
+            return 0
+          fi
+          warn "请输入 1、2、3 或 4。"
+          ;;
+        *)
+          if [[ "$has_state" == "true" ]]; then
+            warn "请输入 1、2、3、4 或 5。"
+          else
+            warn "请输入 1、2、3 或 4。"
+          fi
+          ;;
+      esac
+    done
+  fi
+
+  validate_mode_cli_flags
   info "安装方案：${mode}"
 }
 
@@ -2457,10 +3000,14 @@ run_preflight_checks() {
       warn "未找到 curl，部分网络检查将在安装基础依赖后执行。"
     fi
   fi
+
+  if [[ "$update_mode" == "true" || "$keep_credentials" == "true" ]]; then
+    plan_credentials_and_changes
+  fi
 }
 
 need_xray_overwrite() {
-  [[ "$mode" != "relay" && "$existing_xray" == "true" ]]
+  [[ "$mode" != "relay" && "$existing_xray" == "true" && "$update_mode" != "true" ]]
 }
 
 need_caddy_overwrite() {
@@ -2484,6 +3031,13 @@ print_plan_summary() {
 
   {
     printf '\n========== 配置与预检总览 ==========\n'
+    if [[ "$update_mode" == "true" ]]; then
+      if [[ "$upgrade_binaries" == "true" ]]; then
+        printf '执行操作：同步配置模板并升级程序（--update --upgrade）\n'
+      else
+        printf '执行操作：同步配置模板（仅更新配置，不升级程序）\n'
+      fi
+    fi
     printf '安装方案：%s\n' "$mode"
     printf '服务管理器：%s\n' "$init_system"
     if [[ "$mode" == "relay" ]]; then
@@ -2575,8 +3129,18 @@ print_plan_summary() {
     fi
 
     if [[ "$mode" != "relay" ]]; then
-      if need_xray_overwrite; then
-        printf '已有 Xray 配置：存在（继续将直接覆盖，不保留备份，旧链接将失效）\n'
+      if [[ "$update_mode" == "true" ]]; then
+        if [[ "$client_changed" == "true" ]]; then
+          printf '客户端配置影响：存在变更（%s），更新后将重新输出 vless:// 链接\n' "$(join_by '、' "${client_changes[@]}")"
+        else
+          printf '客户端配置影响：无变化（保留全部现有凭据，旧 vless:// 链接继续有效）\n'
+        fi
+      elif need_xray_overwrite; then
+        if [[ "$keep_credentials" == "true" ]]; then
+          printf '已有 Xray 配置：存在（将保留兼容凭据并覆盖配置，不保留备份）\n'
+        else
+          printf '已有 Xray 配置：存在（继续将直接覆盖，不保留备份，旧链接将失效）\n'
+        fi
       else
         printf '已有 Xray 配置：无\n'
       fi
@@ -2617,6 +3181,12 @@ print_check_json() {
   printf '{'
   printf '"action":"check",'
   printf '"ok":%s,' "$(json_bool "$ok")"
+  if [[ "$update_mode" == "true" ]]; then
+    printf '"update":true,'
+    printf '"upgrade":%s,' "$(json_bool "$upgrade_binaries")"
+    printf '"client_changed":%s,' "$(json_bool "$client_changed")"
+    printf '"client_changes":%s,' "$(json_string_array "${client_changes[@]}")"
+  fi
   printf '"mode":%s,' "$(json_string "$mode")"
   printf '"init_system":%s,' "$(json_string "$init_system")"
   printf '"config":{'
@@ -2780,7 +3350,11 @@ confirm_and_authorize_execution() {
 
   if [[ "$missing_xray" == "true" || "$missing_caddy" == "true" || "$missing_haproxy" == "true" || "$missing_realm" == "true" ]]; then
     if [[ "$missing_xray" == "true" ]]; then
-      warn "即将直接覆盖已有 Xray 配置（不保留备份），旧导入链接将失效。"
+      if [[ "$keep_credentials" == "true" ]]; then
+        warn "即将覆盖已有 Xray 配置（不保留备份），脚本会尽量保留现有兼容凭据。"
+      else
+        warn "即将直接覆盖已有 Xray 配置（不保留备份），旧导入链接将失效。"
+      fi
     fi
     if [[ "$missing_caddy" == "true" ]]; then
       warn "即将直接覆盖非本脚本生成的 ${CADDY_FILE}（不保留备份），其中原有站点将失效。"
@@ -2791,8 +3365,17 @@ confirm_and_authorize_execution() {
     if [[ "$missing_realm" == "true" ]]; then
       warn "即将直接覆盖非本脚本生成的 ${REALM_FILE}（不保留备份），其中原有转发规则将失效。"
     fi
-    prompt_read answer "确认覆盖上述已有配置并开始安装？[y/N] "
+    prompt_read answer "确认覆盖上述已有配置并继续？[y/N] "
     [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
+  elif [[ "$update_mode" == "true" ]]; then
+    if [[ "$client_changed" == "true" ]]; then
+      warn "本次更新包含客户端配置变更（$(join_by '、' "${client_changes[@]}")），完成后需要重新导入新的 vless:// 链接。"
+      prompt_read answer "确认执行更新？[y/N] "
+      [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
+    else
+      prompt_read answer "确认同步最新配置模板（现有客户端链接不受影响）？[Y/n] "
+      [[ -z "$answer" || "$answer" =~ ^[Yy]$ ]] || die "已取消。"
+    fi
   else
     prompt_read answer "确认按以上配置开始安装？[Y/n] "
     [[ -z "$answer" || "$answer" =~ ^[Yy]$ ]] || die "已取消。"
@@ -2809,6 +3392,11 @@ require_public_ipv6() {
 
 install_xray() {
   local installer_url="$XRAY_INSTALL_URL_SYSTEMD"
+
+  if [[ "$update_mode" == "true" && "$upgrade_binaries" != "true" && -x "$XRAY_BIN" ]]; then
+    info "保留已安装的 Xray（如需升级程序请加 --upgrade）：$("$XRAY_BIN" version 2>/dev/null | head -n 1 || printf '%s' "$XRAY_BIN")"
+    return 0
+  fi
 
   [[ "$init_system" == "systemd" ]] || installer_url="$XRAY_INSTALL_URL_OPENRC"
   # BusyBox mktemp（Alpine）要求 XXXXXX 位于模板末尾。
@@ -2965,8 +3553,12 @@ configure_selinux_haproxy() {
 install_realm() {
   local arch realm_arch archive_url bin_path
 
-  if [[ -x "$REALM_BIN" ]]; then
-    info "检测到已安装 realm：$("$REALM_BIN" -v 2>/dev/null | head -n 1 || printf '%s' "$REALM_BIN")"
+  if [[ -x "$REALM_BIN" && "$upgrade_binaries" != "true" ]]; then
+    if [[ "$update_mode" == "true" ]]; then
+      info "保留已安装的 realm（如需升级程序请加 --upgrade）：$("$REALM_BIN" -v 2>/dev/null | head -n 1 || printf '%s' "$REALM_BIN")"
+    else
+      info "检测到已安装 realm：$("$REALM_BIN" -v 2>/dev/null | head -n 1 || printf '%s' "$REALM_BIN")"
+    fi
     return 0
   fi
 
@@ -3173,6 +3765,12 @@ verify_relay() {
 }
 
 download_geodata() {
+  if [[ "$update_mode" == "true" && "$upgrade_binaries" != "true" &&
+    -s "${ASSET_DIR}/geoip.dat" && -s "${ASSET_DIR}/geosite.dat" ]]; then
+    info "保留已有的路由数据（如需立即刷新请加 --upgrade）：${ASSET_DIR}/geoip.dat、geosite.dat"
+    return 0
+  fi
+
   asset_tmp_dir="$(mktemp -d /tmp/xray-geodata.XXXXXX)"
   info "下载 Loyalsoldier 路由数据……"
   curl -fL --retry 3 --connect-timeout 10 --max-time 300 -o "${asset_tmp_dir}/geoip.dat" "$GEOIP_URL"
@@ -3198,48 +3796,547 @@ random_custom_header() {
     "${hdr_suffixes[$((16#$r2 % ${#hdr_suffixes[@]}))]}"
 }
 
-generate_credentials() {
-  local key_output
+# 纯 POSIX awk JSON 扁平化解析器（兼容 BusyBox awk / mawk / gawk，支持 JSONC 注释），
+# 输出形如 "inbounds.0.tag<TAB>xhttp-in" 的键值对行。
+flatten_json_file() {
+  local file="$1"
+  awk '
+    { content = content $0 "\n" }
+    END {
+      len = length(content)
+      pos = 1
+      depth = 0
+      while (pos <= len) {
+        while (pos <= len) {
+          c = substr(content, pos, 1)
+          if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+            pos++
+            continue
+          }
+          if (c == "/" && pos < len) {
+            nc = substr(content, pos + 1, 1)
+            if (nc == "/") {
+              pos += 2
+              while (pos <= len && substr(content, pos, 1) != "\n") pos++
+              continue
+            } else if (nc == "*") {
+              pos += 2
+              while (pos < len && substr(content, pos, 2) != "*/") pos++
+              pos += 2
+              continue
+            }
+          }
+          break
+        }
+        if (pos > len) break
+        c = substr(content, pos, 1)
 
-  uuid="$("$XRAY_BIN" uuid | tr -d '\r\n')"
-  [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || die "UUID 生成失败。"
+        if (c == "{") {
+          if (depth > 0 && ctype[depth] == "arr") {
+            ckey[depth] = arr_idx[depth] ""
+            arr_idx[depth]++
+          }
+          depth++
+          ctype[depth] = "obj"
+          ostate[depth] = "key"
+          ckey[depth] = ""
+          pos++
+        } else if (c == "}") {
+          if (depth > 0) depth--
+          if (depth > 0) {
+            if (ctype[depth] == "obj") ostate[depth] = "comma"
+            else astate[depth] = "comma"
+          }
+          pos++
+        } else if (c == "[") {
+          if (depth > 0 && ctype[depth] == "arr") {
+            ckey[depth] = arr_idx[depth] ""
+            arr_idx[depth]++
+          }
+          depth++
+          ctype[depth] = "arr"
+          arr_idx[depth] = 0
+          astate[depth] = "val"
+          ckey[depth] = ""
+          pos++
+        } else if (c == "]") {
+          if (depth > 0) depth--
+          if (depth > 0) {
+            if (ctype[depth] == "obj") ostate[depth] = "comma"
+            else astate[depth] = "comma"
+          }
+          pos++
+        } else if (c == ":") {
+          if (depth > 0 && ctype[depth] == "obj") ostate[depth] = "val"
+          pos++
+        } else if (c == ",") {
+          if (depth > 0) {
+            if (ctype[depth] == "obj") ostate[depth] = "key"
+            else astate[depth] = "val"
+          }
+          pos++
+        } else if (c == "\"") {
+          pos++
+          str = ""
+          while (pos <= len) {
+            ch = substr(content, pos, 1)
+            if (ch == "\\") {
+              pos++
+              esc = substr(content, pos, 1)
+              if (esc == "\"" || esc == "\\" || esc == "/") str = str esc
+              else if (esc == "n") str = str " "
+              else if (esc == "r") str = str ""
+              else if (esc == "t") str = str " "
+              else str = str esc
+              pos++
+            } else if (ch == "\"") {
+              pos++
+              break
+            } else {
+              str = str ch
+              pos++
+            }
+          }
+          if (depth > 0 && ctype[depth] == "obj" && ostate[depth] == "key") {
+            ckey[depth] = str
+            ostate[depth] = "colon"
+          } else {
+            if (depth > 0 && ctype[depth] == "arr") {
+              ckey[depth] = arr_idx[depth] ""
+              arr_idx[depth]++
+            }
+            p = ""
+            for (i = 1; i <= depth; i++) {
+              p = (p == "" ? ckey[i] : p "." ckey[i])
+            }
+            print p "\t" str
+            if (depth > 0) {
+              if (ctype[depth] == "obj") ostate[depth] = "comma"
+              else astate[depth] = "comma"
+            }
+          }
+        } else {
+          lit = ""
+          while (pos <= len) {
+            ch = substr(content, pos, 1)
+            if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "," || ch == "}" || ch == "]") break
+            lit = lit ch
+            pos++
+          }
+          if (depth > 0 && ctype[depth] == "arr") {
+            ckey[depth] = arr_idx[depth] ""
+            arr_idx[depth]++
+          }
+          p = ""
+          for (i = 1; i <= depth; i++) {
+            p = (p == "" ? ckey[i] : p "." ckey[i])
+          }
+          print p "\t" lit
+          if (depth > 0) {
+            if (ctype[depth] == "obj") ostate[depth] = "comma"
+            else astate[depth] = "comma"
+          }
+        }
+      }
+    }
+  ' "$file"
+}
 
-  if uses_reality; then
-    key_output="$("$XRAY_BIN" x25519)"
-    private_key="$(awk -F': *' 'tolower($1) ~ /private/ {print $2; exit}' <<<"$key_output")"
-    public_key="$(awk -F': *' 'tolower($1) ~ /(password|public)/ {print $2; exit}' <<<"$key_output")"
-    short_id="$(openssl rand -hex 8)"
+inspect_existing_xray_config() {
+  local key val idx vless_idx="" xhttp_idx="" rdown_idx=""
+  local -A jmap=()
 
-    [[ -n "$private_key" && -n "$public_key" ]] || die "REALITY X25519 密钥生成失败。"
-    [[ "$short_id" =~ ^[0-9a-f]{16}$ ]] || die "Short ID 生成失败。"
+  [[ "$cfg_inspected" != "true" ]] || return 0
+  cfg_inspected="true"
+
+  cfg_uuid=""
+  cfg_vless_flow=""
+  cfg_private_key=""
+  cfg_short_id=""
+  cfg_reality_sni=""
+  cfg_vless_decryption=""
+  cfg_xhttp_path=""
+  cfg_xpadding_obfs_mode=""
+  cfg_xpadding_header=""
+  cfg_xsession_header=""
+  cfg_xseq_header=""
+
+  [[ -s "$CONFIG_FILE" ]] || return 0
+
+  while IFS=$'\t' read -r key val; do
+    [[ -n "$key" ]] || continue
+    jmap["$key"]="$val"
+    if [[ "$key" =~ ^inbounds\.([0-9]+)\.tag$ ]]; then
+      idx="${BASH_REMATCH[1]}"
+      case "$val" in
+        vless-in) vless_idx="$idx" ;;
+        xhttp-in) xhttp_idx="$idx" ;;
+        reality-down-in) rdown_idx="$idx" ;;
+      esac
+    fi
+  done < <(flatten_json_file "$CONFIG_FILE")
+
+  if [[ "$mode" == "reality" ]]; then
+    if [[ -n "$vless_idx" ]]; then
+      cfg_uuid="${jmap["inbounds.${vless_idx}.settings.clients.0.id"]:-}"
+      cfg_vless_flow="${jmap["inbounds.${vless_idx}.settings.clients.0.flow"]:-}"
+      cfg_private_key="${jmap["inbounds.${vless_idx}.streamSettings.realitySettings.privateKey"]:-}"
+      cfg_short_id="${jmap["inbounds.${vless_idx}.streamSettings.realitySettings.shortIds.0"]:-}"
+      cfg_reality_sni="${jmap["inbounds.${vless_idx}.streamSettings.realitySettings.serverNames.0"]:-}"
+    fi
+    if [[ -z "$cfg_uuid" && -n "$xhttp_idx" ]]; then
+      cfg_uuid="${jmap["inbounds.${xhttp_idx}.settings.clients.0.id"]:-}"
+    fi
+    if [[ -z "$cfg_private_key" && -n "$rdown_idx" ]]; then
+      cfg_private_key="${jmap["inbounds.${rdown_idx}.streamSettings.realitySettings.privateKey"]:-}"
+      cfg_short_id="${jmap["inbounds.${rdown_idx}.streamSettings.realitySettings.shortIds.0"]:-}"
+      cfg_reality_sni="${jmap["inbounds.${rdown_idx}.streamSettings.realitySettings.serverNames.0"]:-}"
+    fi
+  else
+    if [[ -n "$xhttp_idx" ]]; then
+      cfg_uuid="${jmap["inbounds.${xhttp_idx}.settings.clients.0.id"]:-}"
+      cfg_vless_flow="${jmap["inbounds.${xhttp_idx}.settings.clients.0.flow"]:-}"
+      cfg_vless_decryption="${jmap["inbounds.${xhttp_idx}.settings.decryption"]:-}"
+      cfg_xhttp_path="${jmap["inbounds.${xhttp_idx}.streamSettings.xhttpSettings.path"]:-}"
+      cfg_xpadding_obfs_mode="${jmap["inbounds.${xhttp_idx}.streamSettings.xhttpSettings.extra.xPaddingObfsMode"]:-}"
+      cfg_xpadding_header="${jmap["inbounds.${xhttp_idx}.streamSettings.xhttpSettings.extra.xPaddingHeader"]:-}"
+      cfg_xsession_header="${jmap["inbounds.${xhttp_idx}.streamSettings.xhttpSettings.extra.sessionIDKey"]:-}"
+      cfg_xseq_header="${jmap["inbounds.${xhttp_idx}.streamSettings.xhttpSettings.extra.seqKey"]:-}"
+    fi
+    if [[ -z "$cfg_uuid" && -n "$vless_idx" ]]; then
+      cfg_uuid="${jmap["inbounds.${vless_idx}.settings.clients.0.id"]:-}"
+    fi
+    if [[ -n "$rdown_idx" ]]; then
+      cfg_private_key="${jmap["inbounds.${rdown_idx}.streamSettings.realitySettings.privateKey"]:-}"
+      cfg_short_id="${jmap["inbounds.${rdown_idx}.streamSettings.realitySettings.shortIds.0"]:-}"
+      cfg_reality_sni="${jmap["inbounds.${rdown_idx}.streamSettings.realitySettings.serverNames.0"]:-}"
+    elif [[ -n "$vless_idx" ]]; then
+      cfg_private_key="${jmap["inbounds.${vless_idx}.streamSettings.realitySettings.privateKey"]:-}"
+      cfg_short_id="${jmap["inbounds.${vless_idx}.streamSettings.realitySettings.shortIds.0"]:-}"
+      cfg_reality_sni="${jmap["inbounds.${vless_idx}.streamSettings.realitySettings.serverNames.0"]:-}"
+    fi
+  fi
+}
+
+derive_public_key_from_private() {
+  local priv="$1" key_output pub=""
+  [[ -n "$priv" && -x "$XRAY_BIN" ]] || return 1
+  key_output="$("$XRAY_BIN" x25519 -i "$priv" 2>/dev/null || true)"
+  pub="$(awk -F': *' 'tolower($1) ~ /(password|public)/ {print $2; exit}' <<<"$key_output" | tr -d '\r\n')"
+  [[ -n "$pub" ]] || return 1
+  printf '%s' "$pub"
+}
+
+derive_vless_encryption_from_decryption() {
+  local dec="$1" n key_part pub_part="" key_output="" out="" i
+  local -a parts=()
+
+  [[ -n "$dec" && "$dec" != "none" && -x "$XRAY_BIN" ]] || return 1
+  IFS='.' read -r -a parts <<<"$dec"
+  n="${#parts[@]}"
+  ((n >= 4)) || return 1
+  [[ "${parts[0]}" == "mlkem768x25519plus" ]] || return 1
+  case "${parts[1]}" in
+    native | xorpub | random) ;;
+    *) return 1 ;;
+  esac
+  [[ "${parts[2]}" =~ ^[0-9]+s$ ]] || return 1
+
+  key_part="${parts[$((n - 1))]}"
+  if [[ "$key_part" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+    pub_part="$(derive_public_key_from_private "$key_part" || true)"
+    [[ "$pub_part" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+  elif [[ "$key_part" =~ ^[A-Za-z0-9_-]{86}$ ]]; then
+    key_output="$("$XRAY_BIN" mlkem768 -i "$key_part" 2>/dev/null || true)"
+    pub_part="$(awk -F': *' 'tolower($1) ~ /^client$/ {print $2; exit}' <<<"$key_output" | tr -d '\r\n')"
+    [[ -n "$pub_part" ]] || return 1
+  else
+    return 1
   fi
 
+  out="${parts[0]}.${parts[1]}.0rtt"
+  for ((i = 3; i < n - 1; i++)); do
+    out+=".${parts[i]}"
+  done
+  out+=".${pub_part}"
+  printf '%s' "$out"
+}
+
+record_client_change() {
+  local item="$1" existing
+  for existing in "${client_changes[@]}"; do
+    [[ "$existing" != "$item" ]] || return 0
+  done
+  client_changes+=("$item")
+  client_changed="true"
+}
+
+# 规划凭据复用/重建策略，并计算与既有客户端配置相比是否存在破坏性变更。
+# 本函数只读，可在预检阶段与执行前重复调用。
+plan_credentials_and_changes() {
+  local eff_addr=""
+
+  client_changes=()
+  client_changed="false"
+  client_changes_planned="true"
+
+  regen_uuid="true"
+  regen_reality="true"
+  regen_xhttp_path="true"
+  regen_xpadding_headers="true"
+  regen_vless_enc="true"
+
+  [[ "$mode" != "relay" ]] || return 0
+
+  if [[ "$keep_credentials" == "true" || "$update_mode" == "true" ]]; then
+    inspect_existing_xray_config
+  fi
+
+  # 1. UUID
+  if [[ "$keep_credentials" == "true" && "$rotate_credentials" != "true" ]] &&
+    [[ "$cfg_uuid" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+    regen_uuid="false"
+  elif [[ "$update_mode" == "true" ]]; then
+    record_client_change "uuid"
+  fi
+
+  # 2. REALITY 密钥与 Short ID
+  if uses_reality; then
+    if [[ "$keep_credentials" == "true" && "$rotate_credentials" != "true" ]] &&
+      [[ -n "$cfg_private_key" && "$cfg_short_id" =~ ^[0-9a-fA-F]{1,16}$ ]]; then
+      if [[ ! -x "$XRAY_BIN" ]] || derive_public_key_from_private "$cfg_private_key" >/dev/null 2>&1; then
+        regen_reality="false"
+      elif [[ "$update_mode" == "true" ]]; then
+        record_client_change "reality_keys"
+      fi
+    elif [[ "$update_mode" == "true" ]]; then
+      record_client_change "reality_keys"
+    fi
+  else
+    regen_reality="false"
+  fi
+
+  # 3. XHTTP 路径
   if [[ "$mode" != "reality" ]]; then
-    xhttp_path="/$(openssl rand -hex 8)"
-    [[ "$xhttp_path" =~ ^/[0-9a-f]{16}$ ]] || die "XHTTP 路径生成失败。"
-    if [[ "$xpadding_obfs" == "on" ]]; then
-      xpadding_header="$(random_custom_header)"
-      xsession_header="$(random_custom_header)"
-      while [[ "$xsession_header" == "$xpadding_header" ]]; do
-        xsession_header="$(random_custom_header)"
-      done
-      xseq_header="$(random_custom_header)"
-      while [[ "$xseq_header" == "$xpadding_header" || "$xseq_header" == "$xsession_header" ]]; do
-        xseq_header="$(random_custom_header)"
-      done
+    if [[ "$keep_credentials" == "true" && "$rotate_credentials" != "true" ]] &&
+      [[ "$update_mode" != "true" || "${state_xhttp_path_rev:-0}" == "$XHTTP_PATH_REV" ]] &&
+      [[ "$cfg_xhttp_path" == /* && ${#cfg_xhttp_path} -ge 2 ]]; then
+      regen_xhttp_path="false"
+    elif [[ "$update_mode" == "true" ]]; then
+      record_client_change "xhttp_path"
+    fi
+  else
+    regen_xhttp_path="false"
+  fi
+
+  # 4. XHTTP Padding / Session / Seq 混淆头
+  if [[ "$mode" != "reality" && "$xpadding_obfs" == "on" ]]; then
+    if [[ "$keep_credentials" == "true" && "$rotate_credentials" != "true" ]] &&
+      [[ "$update_mode" != "true" || "${state_xhttp_obfs_rev:-0}" == "$XHTTP_OBFS_REV" ]] &&
+      [[ "$cfg_xpadding_obfs_mode" == "true" &&
+        -n "$cfg_xpadding_header" && -n "$cfg_xsession_header" && -n "$cfg_xseq_header" &&
+        "$cfg_xpadding_header" != "$cfg_xsession_header" &&
+        "$cfg_xpadding_header" != "$cfg_xseq_header" &&
+        "$cfg_xsession_header" != "$cfg_xseq_header" ]]; then
+      regen_xpadding_headers="false"
+    elif [[ "$update_mode" == "true" ]]; then
+      record_client_change "xpadding_headers"
+    fi
+  else
+    regen_xpadding_headers="false"
+  fi
+
+  # 5. VLESS Encryption
+  if [[ "$vless_enc" == "on" ]]; then
+    if [[ "$keep_credentials" == "true" && "$rotate_credentials" != "true" ]] &&
+      [[ "$update_mode" != "true" || "${state_vless_enc_rev:-0}" == "$VLESS_ENC_REV" ]] &&
+      [[ -n "$cfg_vless_decryption" && "$cfg_vless_decryption" != "none" ]]; then
+      regen_vless_enc="false"
+    elif [[ "$update_mode" == "true" ]]; then
+      record_client_change "vless_encryption"
+    fi
+  else
+    regen_vless_enc="false"
+  fi
+
+  # 6. 拓扑与客户端可见参数差异（仅 --update 模式对比保存的状态）
+  if [[ "$update_mode" == "true" ]]; then
+    if [[ "$mode" == "reality" ]]; then
+      if [[ "$reality_domain" != "$state_reality_domain" ]] ||
+        [[ -n "$cfg_reality_sni" && "$reality_domain" != "$cfg_reality_sni" ]]; then
+        record_client_change "sni"
+      fi
+      eff_addr="${server_address:-${detected_ipv4:-$detected_ipv6}}"
+      if [[ -n "$state_server_address" && -n "$eff_addr" && "$eff_addr" != "$state_server_address" ]]; then
+        record_client_change "server_address"
+      fi
+      if [[ "$fingerprint" != "${state_fingerprint:-chrome}" ]]; then
+        record_client_change "fingerprint"
+      fi
+    else
+      [[ "$cdn_mode" == "$state_cdn_mode" ]] || record_client_change "cdn_mode"
+      [[ "$up_domain" == "$state_up_domain" ]] || record_client_change "up_domain"
+      [[ "$down_domain" == "$state_down_domain" ]] || record_client_change "down_domain"
+      [[ "$down_reality" == "$state_down_reality" ]] || record_client_change "down_reality"
+      if uses_down_reality; then
+        eff_addr="${server_address:-${detected_ipv4:-$detected_ipv6}}"
+        if [[ -n "$state_server_address" && -n "$eff_addr" && "$eff_addr" != "$state_server_address" ]]; then
+          record_client_change "server_address"
+        fi
+        if [[ -n "$cfg_reality_sni" && "$down_reality" != "$cfg_reality_sni" ]]; then
+          record_client_change "down_reality"
+        fi
+      fi
+      if [[ "$cdn_mode" != "none" ]]; then
+        [[ "$cdn_address" == "$state_cdn_address" ]] || record_client_change "cdn_address"
+        [[ "${ech:-false}" == "${state_ech:-false}" ]] || record_client_change "ech"
+        if [[ "$ech" == "true" && "$ech_config" != "${state_ech_config:-$DEFAULT_ECH_CONFIG}" ]]; then
+          record_client_change "ech_config"
+        fi
+      fi
+      if [[ "$vless_enc" != "${state_vless_enc:-off}" ]] ||
+        [[ "$vless_enc" == "off" && -n "$cfg_vless_decryption" && "$cfg_vless_decryption" != "none" ]]; then
+        record_client_change "vless_enc"
+      fi
+      if [[ "$xpadding_obfs" != "${state_xpadding_obfs:-on}" ]] ||
+        [[ "$xpadding_obfs" == "off" && "$cfg_xpadding_obfs_mode" == "true" ]]; then
+        record_client_change "xpadding_obfs"
+      fi
+      [[ "$up_alpn" == "${state_up_alpn:-h2}" ]] || record_client_change "up_alpn"
+      if [[ "$cdn_mode" != "full" ]] && ! uses_down_reality; then
+        [[ "$down_alpn" == "${state_down_alpn:-h2}" ]] || record_client_change "down_alpn"
+      fi
+      [[ "$fingerprint" == "${state_fingerprint:-chrome}" ]] || record_client_change "fingerprint"
+    fi
+
+    # 若已有其他客户端变更需要重新输出链接，但现有非标准 decryption 无法反推客户端 encryption，
+    # 则一并轮换 VLESS Encryption 以确保新输出的 vless:// 链接可用。
+    if [[ "$client_changed" == "true" && "$vless_enc" == "on" && "$regen_vless_enc" == "false" && -x "$XRAY_BIN" ]]; then
+      if ! derive_vless_encryption_from_decryption "$cfg_vless_decryption" >/dev/null 2>&1; then
+        regen_vless_enc="true"
+        record_client_change "vless_encryption"
+      fi
+    fi
+  fi
+}
+
+generate_credentials() {
+  local key_output derived=""
+  local -a kept_items=() new_items=()
+
+  plan_credentials_and_changes
+
+  # 1. UUID
+  if [[ "$regen_uuid" == "false" ]]; then
+    uuid="$cfg_uuid"
+    kept_items+=("UUID")
+  else
+    uuid="$("$XRAY_BIN" uuid | tr -d '\r\n')"
+    [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || die "UUID 生成失败。"
+    new_items+=("UUID")
+  fi
+
+  # 2. REALITY 密钥与 Short ID
+  if uses_reality; then
+    if [[ "$regen_reality" == "false" ]]; then
+      derived="$(derive_public_key_from_private "$cfg_private_key" || true)"
+      if [[ -n "$derived" ]]; then
+        private_key="$cfg_private_key"
+        public_key="$derived"
+        short_id="$cfg_short_id"
+        kept_items+=("REALITY 密钥与 Short ID")
+      else
+        regen_reality="true"
+        [[ "$update_mode" != "true" ]] || record_client_change "reality_keys"
+      fi
+    fi
+    if [[ "$regen_reality" == "true" ]]; then
+      key_output="$("$XRAY_BIN" x25519)"
+      private_key="$(awk -F': *' 'tolower($1) ~ /private/ {print $2; exit}' <<<"$key_output")"
+      public_key="$(awk -F': *' 'tolower($1) ~ /(password|public)/ {print $2; exit}' <<<"$key_output")"
+      short_id="$(openssl rand -hex 8)"
+
+      [[ -n "$private_key" && -n "$public_key" ]] || die "REALITY X25519 密钥生成失败。"
+      [[ "$short_id" =~ ^[0-9a-f]{16}$ ]] || die "Short ID 生成失败。"
+      new_items+=("REALITY 密钥与 Short ID")
     fi
   fi
 
+  # 3. XHTTP 路径与混淆头
+  if [[ "$mode" != "reality" ]]; then
+    if [[ "$regen_xhttp_path" == "false" ]]; then
+      xhttp_path="$cfg_xhttp_path"
+      kept_items+=("XHTTP 路径")
+    else
+      xhttp_path="/$(openssl rand -hex 8)"
+      [[ "$xhttp_path" =~ ^/[0-9a-f]{16}$ ]] || die "XHTTP 路径生成失败。"
+      new_items+=("XHTTP 路径")
+    fi
+
+    if [[ "$xpadding_obfs" == "on" ]]; then
+      if [[ "$regen_xpadding_headers" == "false" ]]; then
+        xpadding_header="$cfg_xpadding_header"
+        xsession_header="$cfg_xsession_header"
+        xseq_header="$cfg_xseq_header"
+        kept_items+=("XHTTP 混淆头")
+      else
+        xpadding_header="$(random_custom_header)"
+        xsession_header="$(random_custom_header)"
+        while [[ "$xsession_header" == "$xpadding_header" ]]; do
+          xsession_header="$(random_custom_header)"
+        done
+        xseq_header="$(random_custom_header)"
+        while [[ "$xseq_header" == "$xpadding_header" || "$xseq_header" == "$xsession_header" ]]; do
+          xseq_header="$(random_custom_header)"
+        done
+        new_items+=("XHTTP 混淆头")
+      fi
+    else
+      xpadding_header=""
+      xsession_header=""
+      xseq_header=""
+    fi
+  fi
+
+  # 4. VLESS Encryption
   if [[ "$vless_enc" == "on" ]]; then
-    key_output="$("$XRAY_BIN" vlessenc)"
-    # 取 X25519 认证的一对，导入链接更短；临时密钥交换本身已是后量子安全的。
-    # xorpub 让经过 CDN 的数据没有固定结构。
-    vless_decryption="$(awk '/X25519/ {f = 1} f && /"decryption"/ {print; exit}' <<<"$key_output" | cut -d'"' -f4)"
-    vless_encryption="$(awk '/X25519/ {f = 1} f && /"encryption"/ {print; exit}' <<<"$key_output" | cut -d'"' -f4)"
-    vless_decryption="${vless_decryption/.native./.xorpub.}"
-    vless_encryption="${vless_encryption/.native./.xorpub.}"
-    [[ "$vless_decryption" == mlkem768x25519plus.xorpub.* &&
-      "$vless_encryption" == mlkem768x25519plus.xorpub.* ]] || die "VLESS Encryption 密钥生成失败。"
+    if [[ "$regen_vless_enc" == "false" ]]; then
+      vless_decryption="$cfg_vless_decryption"
+      derived="$(derive_vless_encryption_from_decryption "$vless_decryption" || true)"
+      if [[ -n "$derived" ]]; then
+        vless_encryption="$derived"
+        kept_items+=("VLESS Encryption 密钥")
+      elif [[ "$update_mode" == "true" && "$client_changed" != "true" ]]; then
+        # 非标准 decryption 格式无法反推客户端公钥，但无其他变更时保持服务端原样不破坏既有客户端。
+        vless_encryption=""
+        kept_items+=("VLESS Encryption 密钥（原样保留）")
+        warn "现有 VLESS Encryption 配置非默认 X25519 格式，已原样保留服务端 decryption；旧客户端链接继续有效。"
+      else
+        warn "现有 VLESS Encryption 配置无法反推客户端 encryption 公钥，已重新生成密钥对。"
+        regen_vless_enc="true"
+        [[ "$update_mode" != "true" ]] || record_client_change "vless_encryption"
+      fi
+    fi
+    if [[ "$regen_vless_enc" == "true" ]]; then
+      key_output="$("$XRAY_BIN" vlessenc)"
+      # 取 X25519 认证的一对，导入链接更短；临时密钥交换本身已是后量子安全的。
+      # xorpub 让经过 CDN 的数据没有固定结构。
+      vless_decryption="$(awk '/X25519/ {f = 1} f && /"decryption"/ {print; exit}' <<<"$key_output" | cut -d'"' -f4)"
+      vless_encryption="$(awk '/X25519/ {f = 1} f && /"encryption"/ {print; exit}' <<<"$key_output" | cut -d'"' -f4)"
+      vless_decryption="${vless_decryption/.native./.xorpub.}"
+      vless_encryption="${vless_encryption/.native./.xorpub.}"
+      [[ "$vless_decryption" == mlkem768x25519plus.xorpub.* &&
+        "$vless_encryption" == mlkem768x25519plus.xorpub.* ]] || die "VLESS Encryption 密钥生成失败。"
+      new_items+=("VLESS Encryption 密钥")
+    fi
+  else
+    vless_decryption="none"
+    vless_encryption="none"
+  fi
+
+  if [[ "$keep_credentials" == "true" || "$update_mode" == "true" ]]; then
+    ((${#kept_items[@]} == 0)) || info "已保留现有凭据：$(join_by '、' "${kept_items[@]}")"
+    ((${#new_items[@]} == 0)) || info "已新生成凭据：$(join_by '、' "${new_items[@]}")"
   fi
 }
 
@@ -4214,8 +5311,13 @@ print_install_json() {
 
   json_emitted="true"
   printf '{'
-  printf '"action":"install",'
+  printf '"action":%s,' "$(json_string "$(current_action)")"
   printf '"ok":true,'
+  if [[ "$update_mode" == "true" ]]; then
+    printf '"upgraded":%s,' "$(json_bool "$upgrade_binaries")"
+    printf '"client_changed":%s,' "$(json_bool "$client_changed")"
+    printf '"client_changes":%s,' "$(json_string_array "${client_changes[@]}")"
+  fi
   printf '"mode":%s,' "$(json_string "$mode")"
   printf '"init_system":%s,' "$(json_string "$init_system")"
   printf '"config":{'
@@ -4272,7 +5374,7 @@ print_install_json() {
       printf '"xpadding_header":%s,' "$(json_nullable_string "$xpadding_header")"
       printf '"xsession_header":%s,' "$(json_nullable_string "$xsession_header")"
       printf '"xseq_header":%s,' "$(json_nullable_string "$xseq_header")"
-      printf '"vless_encryption":%s,' "$(json_string "$vless_encryption")"
+      printf '"vless_encryption":%s,' "$(json_nullable_string "$vless_encryption")"
       printf '"vless_flow":%s' "$(json_nullable_string "$vless_flow")"
       if uses_down_reality; then
         printf ',"public_key":%s' "$(json_string "$public_key")"
@@ -4319,10 +5421,11 @@ print_install_json() {
     printf '"realm_binary":%s,' "$(json_string "$REALM_BIN")"
     printf '"realm_config":%s,' "$(json_string "$REALM_FILE")"
     if [[ "$init_system" == "systemd" ]]; then
-      printf '"realm_service":"/etc/systemd/system/realm.service"'
+      printf '"realm_service":"/etc/systemd/system/realm.service",'
     else
-      printf '"realm_service":"/etc/init.d/realm"'
+      printf '"realm_service":"/etc/init.d/realm",'
     fi
+    printf '"state_file":%s' "$(json_string "$(state_file_path)")"
   else
     printf '"xray_config":%s' "$(json_string "$CONFIG_FILE")"
     if [[ "$mode" != "reality" ]]; then
@@ -4332,6 +5435,7 @@ print_install_json() {
       fi
       printf ',"site_dirs":%s' "$(json_string_array "${site_dir_paths[@]}")"
     fi
+    printf ',"state_file":%s' "$(json_string "$(state_file_path)")"
   fi
   printf '},'
 
@@ -4383,7 +5487,22 @@ print_reality_result() {
     return 0
   fi
 
-  printf '\n\033[1;32m安装完成，Xray 正在运行。\033[0m\n\n'
+  if [[ "$update_mode" == "true" ]]; then
+    if [[ "$upgrade_binaries" == "true" ]]; then
+      printf '\n\033[1;32m更新完成，Xray 程序与配置模板已同步并正在运行。\033[0m\n\n'
+    else
+      printf '\n\033[1;32m更新完成，配置模板已同步，Xray 正在运行。\033[0m\n\n'
+    fi
+    if [[ "$client_changed" != "true" ]]; then
+      printf '客户端配置：无变化，现有 vless:// 导入链接继续有效（无需重新导入）。\n\n'
+      printf '服务端配置：%s\n' "$CONFIG_FILE"
+      print_status_hint xray
+      return 0
+    fi
+    printf '\033[1;33m[提示]\033[0m 客户端配置已变更（%s），请使用以下新链接更新客户端：\n\n' "$(join_by '、' "${client_changes[@]}")"
+  else
+    printf '\n\033[1;32m安装完成，Xray 正在运行。\033[0m\n\n'
+  fi
   printf '服务器地址：%s\n' "$server_address"
   printf '端口：%s\n' "$PORT"
   printf 'UUID：%s\n' "$uuid"
@@ -4469,7 +5588,52 @@ print_xhttp_result() {
     site_dirs+="${site_dirs:+、}${SITE_ROOT}/${domain}"
   done
 
-  if uses_haproxy; then
+  if [[ "$update_mode" == "true" ]]; then
+    if uses_haproxy; then
+      if [[ "$upgrade_binaries" == "true" ]]; then
+        printf '\n\033[1;32m更新完成，程序与配置模板已同步，Xray、Caddy 与 HAProxy 正在运行。\033[0m\n\n'
+      else
+        printf '\n\033[1;32m更新完成，配置模板已同步，Xray、Caddy 与 HAProxy 正在运行。\033[0m\n\n'
+      fi
+    else
+      if [[ "$upgrade_binaries" == "true" ]]; then
+        printf '\n\033[1;32m更新完成，程序与配置模板已同步，Xray 与 Caddy 正在运行。\033[0m\n\n'
+      else
+        printf '\n\033[1;32m更新完成，配置模板已同步，Xray 与 Caddy 正在运行。\033[0m\n\n'
+      fi
+    fi
+    if [[ "$client_changed" != "true" ]]; then
+      printf '客户端配置：无变化，现有 vless:// 导入链接继续有效（无需重新导入）。\n\n'
+      if uses_any_relay && [[ "$up_relay" != "$state_up_relay" || "$down_relay" != "$state_down_relay" || "$origin_address" != "$state_origin_address" ]]; then
+        printf '========== 转发机配置已变更：请在转发机上更新 realm ==========\n'
+        printf '以下命令不含任何 UUID、私钥或加密密钥，请分别复制到对应转发机执行：\n\n'
+        for i in "${!relay_cmd_roles[@]}"; do
+          if [[ "${relay_cmd_roles[i]}" == "up" ]]; then
+            role_label="上行转发机"
+          else
+            role_label="下行转发机"
+          fi
+          printf '[%s · %s]（转发至本机隔离端口 %s）：\n%s\n\n' \
+            "$role_label" "${relay_cmd_targets[i]}" "${relay_cmd_ports[i]}" "${relay_cmd_strings[i]}"
+        done
+        print_origin_firewall_summary
+      fi
+      printf 'Xray 配置：%s\n' "$CONFIG_FILE"
+      printf 'Caddy 配置：%s\n' "$CADDY_FILE"
+      if uses_haproxy; then
+        printf 'HAProxy 配置：%s\n' "$HAPROXY_FILE"
+      fi
+      printf '伪装站点目录：%s\n' "$site_dirs"
+      if uses_haproxy; then
+        print_status_hint xray caddy haproxy
+      else
+        print_status_hint xray caddy
+      fi
+      printf '\n'
+      return 0
+    fi
+    printf '\033[1;33m[提示]\033[0m 客户端配置已变更（%s），请使用以下新链接更新客户端：\n\n' "$(join_by '、' "${client_changes[@]}")"
+  elif uses_haproxy; then
     printf '\n\033[1;32m安装完成，Xray、Caddy 与 HAProxy 正在运行。\033[0m\n\n'
   else
     printf '\n\033[1;32m安装完成，Xray 与 Caddy 正在运行。\033[0m\n\n'
@@ -4617,7 +5781,15 @@ print_relay_result() {
     return 0
   fi
 
-  printf '\n\033[1;32m安装完成，realm 转发服务正在运行。\033[0m\n\n'
+  if [[ "$update_mode" == "true" ]]; then
+    if [[ "$upgrade_binaries" == "true" ]]; then
+      printf '\n\033[1;32m更新完成，realm 程序与配置已同步并正在运行。\033[0m\n\n'
+    else
+      printf '\n\033[1;32m更新完成，realm 配置模板已同步，转发服务正在运行。\033[0m\n\n'
+    fi
+  else
+    printf '\n\033[1;32m安装完成，realm 转发服务正在运行。\033[0m\n\n'
+  fi
   printf '目标落地机：%s\n' "$(format_host_port "$relay_remote" "$relay_remote_port")"
   if [[ "$relay_no_http" == "true" ]]; then
     printf '转发端口：TCP %s -> %s（REALITY 转发，未监听 80）\n' "$PORT" "$(format_host_port "$relay_remote" "$relay_remote_port")"
@@ -4648,7 +5820,7 @@ main() {
   select_mode
 
   if [[ "$mode" == "relay" ]]; then
-    prompt_relay_options
+    [[ "$update_mode" == "true" ]] || prompt_relay_options
     finalize_options
     run_preflight_checks
 
@@ -4674,31 +5846,34 @@ main() {
     fi
     start_service realm
     verify_relay
+    write_install_state
     print_relay_result
     return 0
   fi
 
   validate_fingerprint
 
-  if [[ "$mode" == "reality" ]]; then
-    prompt_domain
-    if [[ "$address_cli" == "true" && -n "$server_address" ]]; then
-      validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
+  if [[ "$update_mode" != "true" ]]; then
+    if [[ "$mode" == "reality" ]]; then
+      prompt_domain
+      if [[ "$address_cli" == "true" && -n "$server_address" ]]; then
+        validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
+      fi
+      # 提前探测公网 IP（若已有 curl），方便交互高级选项与总览直接显示探测结果。
+      probe_public_ips
+    else
+      [[ "$mode" == "hybrid" ]] || prompt_cdn_mode
+      prompt_xhttp_domains
+      prompt_xhttp_relays
+      validate_fingerprint
+      prompt_cdn_options
+      prompt_vless_enc
+      configure_xpadding_obfs
+      configure_alpn
     fi
-    # 提前探测公网 IP（若已有 curl），方便交互高级选项与总览直接显示探测结果。
-    probe_public_ips
-  else
-    [[ "$mode" == "hybrid" ]] || prompt_cdn_mode
-    prompt_xhttp_domains
-    prompt_xhttp_relays
-    validate_fingerprint
-    prompt_cdn_options
-    prompt_vless_enc
-    configure_xpadding_obfs
-    configure_alpn
-  fi
 
-  prompt_advanced_options
+    prompt_advanced_options
+  fi
   finalize_options
   run_preflight_checks
 
@@ -4753,7 +5928,10 @@ main() {
       reality_tls_ping_status="failed"
       warn "Xray 未能确认伪装站点的 TLS 可用性；节点可能仍能启动，但建议更换支持 TLS 1.3 的目标域名。"
     fi
-    build_links
+    if [[ "$update_mode" != "true" || "$client_changed" == "true" ]]; then
+      build_links
+    fi
+    write_install_state
     print_reality_result
   else
     # 方案 2（上行远端转发 + 本机下行 REALITY）：Caddy 不占 443，先重启 Caddy 释放可能旧占的 443 再启 Xray；
@@ -4775,8 +5953,11 @@ main() {
       fi
     fi
     verify_https
-    build_links
+    if [[ "$update_mode" != "true" || "$client_changed" == "true" ]]; then
+      build_links
+    fi
     build_relay_commands
+    write_install_state
     print_xhttp_result
   fi
 }

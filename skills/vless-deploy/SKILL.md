@@ -51,10 +51,12 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 ## 2. 只读预检（`--check --json`）
 
-安装前先跑只读预检，不装包、不改系统，一次拿到环境、端口、已有配置、公网 IP 和 DNS 状态：
+安装或更新前先跑只读预检，不装包、不改系统，一次拿到环境、端口、已有配置、公网 IP 和 DNS 状态：
 
 ```bash
 sudo bash ./install.sh --check --json --mode <reality|xhttp|hybrid> <已确定的参数>
+# 已部署节点同步最新模板前预检（默认不升级程序，会提前返回 client_changed 与 client_changes）
+sudo bash ./install.sh --check --update --json
 ```
 
 按返回的 JSON 处理（stderr 为日志，stdout 为单行 JSON）：
@@ -88,7 +90,8 @@ sudo bash ./install.sh --json --mode <reality|xhttp|hybrid> <参数...>
   - 全部明确同意 → 加 `--force`。
 - **多机转发顺序**：先在落地机安装（带 `--up-relay` / `--down-relay`），从落地机 JSON 的 `relay_commands` 取出对应的 `--mode relay` 参数，再在各转发机上先跑 `--check --json` 预检并执行 `--json` 安装（`relay_commands` 不含任何密钥）；转发机启动后会自动验证落地机证书签发与端到端连通性。
 - **跳过证书等待**：若已知 DNS 未生效或仅预部署，可加 `--skip-https-check` 避免等待 90 秒，并在汇报时明确说明证书状态。
-- **直接读取 JSON 结果**：从 `links`、`relay_commands`、`credentials.xhttp_path`、`files.site_dirs`、`checks.https`、`checks.udp_443_listening`、`warnings` 获取结果，无需解析终端文本或额外 `grep` 配置。
+- **同步已部署节点模板（`--update --json`）**：用户只要求同步最新模板（如路由规则、Caddy/HAProxy 模板）且尽量不破坏客户端链接时，先跑 `--check --update --json` 确认 `client_changed` 与 `client_changes`；若存在客户端破坏性变更或需要 `--upgrade` / `--rotate`，先征得用户同意再执行 `--update --json`（`client_changed` 为 `false` 时 `links` 为空，无需让用户重导链接；为 `true` 时将新 `links` 原样交给用户）。
+- **直接读取 JSON 结果**：从 `links`、`relay_commands`、`credentials.xhttp_path`、`files.site_dirs`、`checks.https`、`checks.udp_443_listening`、`warnings`（以及更新时的 `client_changed`、`client_changes`）获取结果，无需解析终端文本或额外 `grep` 配置。
 
 ---
 

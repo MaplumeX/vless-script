@@ -12,6 +12,7 @@
 | Caddy 配置 | `/etc/caddy/Caddyfile` | XHTTP、hybrid |
 | HAProxy 配置 | `/etc/haproxy/haproxy.cfg` | XHTTP（单机 `--down-reality`） |
 | realm 程序与配置 | `/usr/local/bin/realm`、`/etc/realm/config.toml` | relay（转发机模式） |
+| 部署状态文件 | `/usr/local/etc/xray/.install-state`、`/etc/realm/.install-state`（`0600`，不含私钥和链接） | 全部（`--update` 使用） |
 | 伪装站点目录 | `/var/www/<域名>/` | XHTTP、hybrid |
 | 服务单元 | systemd：`xray.service`、`caddy.service`、`haproxy.service`、`realm.service`；OpenRC：`/etc/init.d/xray`、`/etc/init.d/caddy`、`/etc/init.d/haproxy`、`/etc/init.d/realm` | 对应方案 |
 
@@ -61,6 +62,22 @@ haproxy -c -f /etc/haproxy/haproxy.cfg   # 仅 --down-reality
 5. 其余流量直连。
 
 如果希望关闭广告拦截或放开大陆流量，编辑 `/usr/local/etc/xray/config.json` 删掉对应规则，跑完 `xray run -test` 后重启 Xray 即可。
+
+## 同步脚本新模板（保留客户端链接）
+
+如果你更新了脚本里的路由规则、Caddy / HAProxy 模板或服务配置，直接运行 `--update` 即可同步，无需重建节点：
+
+```bash
+# 仅同步配置模板（默认不升级程序，保留现有 UUID / 密钥 / XHTTP 路径与混淆头）
+sudo bash install.sh --update
+
+# 同步配置模板并同时升级 Xray 与路由数据（relay 节点升级 realm）
+sudo bash install.sh --update --upgrade
+```
+
+- **无破坏性变更**（例如只改路由规则、Caddy/HAProxy 模板或升级程序）：保留全部现有凭据，客户端**无需重新导入链接**；
+- **破坏性变更**（例如修改了脚本顶部的客户端契约版本号 `XHTTP_PATH_REV` / `XHTTP_OBFS_REV` / `VLESS_ENC_REV`，或在 `--update` 时主动调整了 `--alpn` / `--vless-enc` / `--rotate` 等参数）：未受影响的密钥继续保留，仅重建必须变更的部分，并在结束时重新输出新的 `vless://` 链接；
+- **旧版脚本安装的机器**（尚无 `.install-state`）：带原安装参数加 `--keep-credentials` 运行一次即可保留现有凭据并生成状态文件，之后就能直接使用 `--update`。
 
 ---
 

@@ -82,10 +82,16 @@ sudo ./install.sh
 hybrid 所需的特性依赖较新的 Xray 内核（2026-07+）；旧客户端或 mihomo 若连不上，可在安装时关闭混淆或加密，
 详见 [XHTTP 方案](docs/xhttp.md#默认开启的保护项与兼容性)。
 
-## 重装或切换方案
+## 同步模板、重装或切换方案
 
-每次运行都会生成新的 UUID 和密钥，旧链接会失效；覆盖已有配置时**不保留备份**（交互模式下会先请你确认）。
+- **同步新模板（不让客户端链接失效）**：如果只是想同步脚本里更新的路由规则、Caddy / HAProxy 模板或 systemd 补丁，直接运行：
 
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash -s -- --update
+  ```
+
+  默认**只同步配置模板、不升级程序**，并保留现有 UUID、密钥和 XHTTP 路径/混淆头；无破坏性变更时旧链接继续有效，只有在算法版本号升级或主动改动客户端参数时才会按最小范围更新并重新输出新的 `vless://` 链接。需要顺带升级 Xray / 路由数据（或转发机的 `realm`）时再加 `--upgrade`。
+- **全新重装**：直接重跑脚本（不加 `--update` / `--keep-credentials`）会生成新的 UUID 和密钥，旧链接会失效；覆盖已有配置时**不保留备份**（交互模式下会先请你确认）。
 - **REALITY → XHTTP / hybrid**，或 **XHTTP ↔ hybrid**：直接重跑脚本选新方案，然后按新方案改 DNS。
 - **XHTTP / hybrid → REALITY**（或从 **XHTTP 下行 REALITY** / **转发机** 切回其他方案）：443 或 80 正被 Caddy、HAProxy 或 realm 占用，先停掉不再需要的服务再重跑脚本：
 

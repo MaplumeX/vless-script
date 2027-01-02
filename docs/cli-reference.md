@@ -48,6 +48,14 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
   --remote 203.0.113.10 --remote-port 20443 --domain up.example.com
 curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
   --remote 203.0.113.10 --remote-port 10443 --no-http
+
+# 10. 同步最新配置模板（默认不升级程序、保留现有凭据；仅在存在破坏性变更时重新输出 vless:// 链接）
+curl -fsSL "$URL" | sudo bash -s -- --update --non-interactive
+# 同时升级 Xray 与路由数据（relay 模式升级 realm）
+curl -fsSL "$URL" | sudo bash -s -- --update --upgrade --non-interactive
+# 旧版脚本部署的节点（尚无状态文件）：带原参数加 --keep-credentials 跑一次即可保留凭据并建立状态文件
+curl -fsSL "$URL" | sudo bash -s -- --non-interactive --force-xray --keep-credentials \
+  --mode xhttp --up-domain up.example.com --down-domain down.example.com
 ```
 
 ## 参数列表
@@ -98,6 +106,10 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
 | `--force-haproxy` | XHTTP（单机 `--down-reality`） | 仅允许无交互覆盖非本脚本生成的 `/etc/haproxy/haproxy.cfg` |
 | `--force-realm` | relay | 仅允许无交互覆盖非本脚本生成的 `/etc/realm/config.toml` |
 | `--skip-https-check` | XHTTP、hybrid、relay | 跳过安装完成后等待 HTTPS 证书就绪的轮询（默认合并最多等 90 秒） |
+| `--update` | 全部 | 同步最新配置模板到已部署节点：自动读取上次保存的非敏感部署状态（`/usr/local/etc/xray/.install-state` 或 `/etc/realm/.install-state`），默认**仅更新配置模板（不升级程序）**并保留现有凭据；允许顺带传参覆盖个别选项。无破坏性变更时旧 `vless://` 链接继续有效；若脚本客户端契约版本号（`XHTTP_PATH_REV` / `XHTTP_OBFS_REV` / `VLESS_ENC_REV`）升级或参数变化导致破坏性更新，仅重建受影响部分并重新输出新链接 |
+| `--upgrade` | 全部（仅配合 `--update`） | 在 `--update` 同步配置模板的同时升级 Xray 程序与 GeoIP/GeoSite 路由数据（`relay` 模式升级 `realm`） |
+| `--keep-credentials` | REALITY、XHTTP、hybrid | 常规重装时从已有 `/usr/local/etc/xray/config.json` 保留兼容凭据（UUID、REALITY 密钥与 Short ID、XHTTP 路径与混淆头、VLESS Encryption），适合为旧版部署补建状态文件；不适用于 `relay` 模式 |
+| `--rotate` | REALITY、XHTTP、hybrid（仅配合 `--update`） | 在 `--update` 时强制轮换全部客户端凭据（UUID、密钥、路径与混淆头）并输出新 `vless://` 链接 |
 | `-h, --help` | — | 显示帮助信息 |
 
 ## 模式推断与校验规则
@@ -115,7 +127,11 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
   - `--down-reality` 与 `--cdn full`、`--down-alpn`、`--alpn h3`、`--fingerprint unsafe` 同传，或与 `--up-domain` 相同；单机未用 relay 时额外拒绝 `--up-alpn h3`；
   - `--cdn full` 传入 `--down-domain`、`--down-relay` 或 `--down-alpn`；
   - `relay` 传入任何非 relay 参数，或 `--no-http` 与 `--domain` / `--udp` 同传。
-- **细粒度覆盖检查**：如果已存在 Xray 配置、非本脚本生成的 Caddyfile、非本脚本生成的 `/etc/haproxy/haproxy.cfg` 或非本脚本生成的 `/etc/realm/config.toml`（首行不含 `# Managed by vless-reality install.sh`），非交互模式会一次性检出所有缺失的授权并报错退出，需按需传入 `--force-xray`、`--force-caddy`、`--force-haproxy`、`--force-realm` 或 `--force`。
+- **更新与凭据参数冲突**：
+  - `--upgrade` 与 `--rotate` 仅允许与 `--update` 同时使用；
+  - `--keep-credentials` 与 `--rotate` 互斥，且两者均不适用于 `relay` 模式；
+  - `--update` 不允许跨方案切换（传入与已保存状态不同的 `--mode` 会报错退出；切换方案请直接重新安装，按需加 `--keep-credentials`）。
+- **细粒度覆盖检查**：如果已存在 Xray 配置、非本脚本生成的 Caddyfile、非本脚本生成的 `/etc/haproxy/haproxy.cfg` 或非本脚本生成的 `/etc/realm/config.toml`（首行不含 `# Managed by vless-reality install.sh`），非交互模式会一次性检出所有缺失的授权并报错退出，需按需传入 `--force-xray`、`--force-caddy`、`--force-haproxy`、`--force-realm` 或 `--force`。（`--update` 模式下更新已部署的 Xray 配置无需 `--force-xray`，但对非托管 Caddy / HAProxy / realm 配置仍保持保护。）
 
 ## JSON 输出契约（`--json`）
 
@@ -126,7 +142,7 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
 - 发生致命错误（参数错误、未授权覆盖、安装失败等）时以非 0 状态码退出，并在 `stdout` 返回：
 
   ```json
-  {"action":"check|install","ok":false,"error":"..."}
+  {"action":"check|install|update","ok":false,"error":"..."}
   ```
 
 ### 只读预检（`--check --json`）
@@ -138,6 +154,7 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `action` / `ok` / `mode` / `init_system` | 基础元信息 | `action` 为 `"check"`，`init_system` 为 `systemd` 或 `openrc` |
+| `update` / `upgrade` / `client_changed` / `client_changes` | 更新预检字段（仅 `--check --update`） | `update` 为 `true`，`upgrade` 指示是否升级程序，`client_changed`（bool）与 `client_changes`（string[]）提前预告是否需要更换客户端 `vless://` 链接 |
 | `config` | object | 解析并补齐默认值后的最终配置参数 |
 | `detected` | object | `public_ipv4`、`public_ipv6`、`reality_target`（目标站 TLS 1.3/H2 预检状态） |
 | `existing` | object | `xray_config`（bool）、`caddy_config` / `haproxy_config` / `realm_config`（`none` / `managed` / `unmanaged`）、`non_empty_site_dirs`（string[]） |
@@ -145,17 +162,18 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode relay \
 | `blockers` | string[] | 阻止安装的硬错误（如端口被占、hybrid 缺少公网 IPv6） |
 | `warnings` | string[] | 非阻断提醒（如 DNS 尚未解析到本机或转发机） |
 
-### 安装结果（`--json`）
+### 安装与更新结果（`--json`）
 
 成功时退出码为 `0`，核心字段：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `action` / `ok` / `mode` / `init_system` | 基础元信息 | `action` 为 `"install"`，`ok` 为 `true` |
+| `action` / `ok` / `mode` / `init_system` | 基础元信息 | `action` 为 `"install"` 或 `"update"`，`ok` 为 `true` |
+| `upgraded` / `client_changed` / `client_changes` | 更新状态（仅 `--update`） | `upgraded`（bool）表示是否执行了程序升级；`client_changed`（bool）与 `client_changes`（string[]）标明客户端配置是否变化及变动项 |
 | `config` | object | 实际写入的生效配置（XHTTP 另含 `up_relay`、`down_relay`、`origin_address`、`up_origin_port`、`down_origin_port`；`relay` 含 `remote`、`remote_port`、`port`、`domain`、`http`、`udp`） |
-| `credentials` | object | 生成的凭据（`relay` 模式不含此字段；REALITY：`uuid`、`public_key`、`short_id`、`sni`；XHTTP/hybrid：`uuid`、`xhttp_path`、`xpadding_header`、`xsession_header`、`xseq_header`、`vless_encryption`、`vless_flow`；使用 `--down-reality` 时另含 `public_key`、`short_id`、`reality_sni`） |
-| `links` | object[] | 每项含 `type`、`name`、`uri`（完整 `vless://` 链接；`relay` 模式不含此字段） |
+| `credentials` | object | 当前生效凭据（`relay` 模式不含此字段；REALITY：`uuid`、`public_key`、`short_id`、`sni`；XHTTP/hybrid：`uuid`、`xhttp_path`、`xpadding_header`、`xsession_header`、`xseq_header`、`vless_encryption`、`vless_flow`；使用 `--down-reality` 时另含 `public_key`、`short_id`、`reality_sni`） |
+| `links` | object[] | 每项含 `type`、`name`、`uri`（完整 `vless://` 链接；`relay` 模式不含此字段；`--update` 且 `client_changed` 为 `false` 时为空数组 `[]`） |
 | `relay_commands` | object[] | 仅 XHTTP 启用 `--up-relay` / `--down-relay` 时出现；每项含 `role`（`up` / `down`）、`relay`、`remote`、`remote_port`、`domain`、`http`、`udp`、`command`（不含凭据，可直接复制到转发机执行） |
-| `files` | object | REALITY/XHTTP/hybrid 含 `xray_config`（XHTTP/hybrid 另含 `caddy_config`、`site_dirs`，单机 `--down-reality` 另含 `haproxy_config`）；`relay` 含 `realm_binary`、`realm_config`、`realm_service` |
+| `files` | object | REALITY/XHTTP/hybrid 含 `xray_config`、`state_file`（XHTTP/hybrid 另含 `caddy_config`、`site_dirs`，单机 `--down-reality` 另含 `haproxy_config`）；`relay` 含 `realm_binary`、`realm_config`、`realm_service`、`state_file` |
 | `checks` | object | REALITY 含 `reality_tls_ping`；XHTTP/hybrid 含 `https`（按域名标注 `ready` / `pending_relay` / `timeout` / `skipped`）、`udp_443_listening` 及可选 `reality_tls_ping`；`relay` 含 `tcp_443_listening`、`udp_443_listening`、`origin_reachable` 及可选 `https` |
 | `warnings` | string[] | 安装期间产生的所有提醒 |
