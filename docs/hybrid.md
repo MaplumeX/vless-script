@@ -57,7 +57,7 @@ flowchart LR
 ### 2. 运行安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh | sudo bash
 ```
 
 选 **3（hybrid）**，依次输入上行域名、下行域名（可选填 IPv4 优选 IP 或优选域名）。

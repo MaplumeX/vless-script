@@ -8,7 +8,7 @@
 ## 常用非交互命令
 
 ```bash
-URL=https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh
+URL=https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh
 
 # 1. 只读预检（不装包、不改配置，以 JSON 输出环境、端口、已有配置和 DNS 状态）
 curl -fsSL "$URL" | sudo bash -s -- --check --json --mode xhttp \

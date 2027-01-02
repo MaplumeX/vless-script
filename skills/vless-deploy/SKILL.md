@@ -27,7 +27,7 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
   ```
 
   首次连接因未信任主机指纹失败时，先向用户确认指纹或让其自行加入 `~/.ssh/known_hosts`，不要跳过校验。
-- **手边只有本文档、没有仓库检出**：先下载 `https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh` 并通读确认后再执行。
+- **手边只有本文档、没有仓库检出**：先下载 `https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh` 并通读确认后再执行。
 - **检查免密提权**：通过 stdin 管道跑 `sudo bash -s` 无法输入密码。先检查 `id -u; [ "$(id -u)" -eq 0 ] || sudo -n true`；失败则直接告知用户改用 root、配置免密 sudo 或由用户自己执行，不要硬跑卡死。
 
 ---

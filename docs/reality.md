@@ -31,7 +31,7 @@ flowchart LR
 执行一键脚本，菜单选 **1**，输入目标域名即可：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh | sudo bash
 ```
 
 完成后脚本会打印服务器地址、UUID、公钥、Short ID、SNI 和一条 `vless://` 链接，直接导入客户端就能用。

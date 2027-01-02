@@ -36,21 +36,21 @@
 在服务器上运行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh | sudo bash
 ```
 
 Alpine Linux 默认没有 `bash` 和 `curl`，先补装：
 
 ```bash
 sudo apk add --no-cache bash curl &&
-  curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh | sudo bash
 ```
 
 也可以先克隆仓库再运行：
 
 ```bash
-git clone https://github.com/MaplumeX/vless-script.git
-cd vless-script
+git clone https://github.com/MaplumeX/vless-xhttp-script.git
+cd vless-xhttp-script
 sudo ./install.sh
 ```
 
@@ -87,7 +87,7 @@ hybrid 所需的特性依赖较新的 Xray 内核（2026-07+）；旧客户端�
 - **同步新模板（不让客户端链接失效）**：如果只是想同步脚本里更新的路由规则、Caddy / HAProxy 模板或 systemd 补丁，直接运行：
 
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash -s -- --update
+  curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh | sudo bash -s -- --update
   ```
 
   默认**只同步配置模板、不升级程序**，并保留现有 UUID、密钥和 XHTTP 路径/混淆头；无破坏性变更时旧链接继续有效，只有在算法版本号升级或主动改动客户端参数时才会按最小范围更新并重新输出新的 `vless://` 链接。需要顺带升级 Xray / 路由数据（或转发机的 `realm`）时再加 `--upgrade`。
@@ -120,7 +120,7 @@ hybrid 所需的特性依赖较新的 Xray 内核（2026-07+）；旧客户端�
 
 - 读取 `AGENTS.md` 的工具（Codex、Cursor、GitHub Copilot 等）会自动找到这份说明；
 - Claude Code 等支持 skill 目录的工具，可链接或复制 `skills/vless-deploy/`；
-- 其他 Agent 可以直接把 raw 链接发给它：`https://raw.githubusercontent.com/MaplumeX/vless-script/main/skills/vless-deploy/SKILL.md`。
+- 其他 Agent 可以直接把 raw 链接发给它：`https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/skills/vless-deploy/SKILL.md`。
 
 之后直接告诉 Agent：“帮我在 `<服务器>` 上部署 XHTTP 节点，域名是 `...`”。覆盖已有配置或停用 Caddy 前，
 Agent 都会先征得你同意。

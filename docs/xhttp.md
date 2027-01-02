@@ -63,7 +63,7 @@ flowchart LR
 ### 2. 运行安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-xhttp-script/main/install.sh | sudo bash
 ```
 
 选 **2（XHTTP）**，按提示选 CDN 方式、下行方式（自有域名 TLS 或 REALITY 偷外部站点）并填入域名。脚本会检查 DNS、装好 Xray 和 Caddy（下行选 REALITY 时一并装好 HAProxy），等待 HTTPS 证书就绪，最后输出 `vless://` 导入链接。
