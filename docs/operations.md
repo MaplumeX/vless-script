@@ -10,9 +10,10 @@
 | Xray 配置 | `/usr/local/etc/xray/config.json` | 全部 |
 | GeoIP / GeoSite | `/usr/local/share/xray/geoip.dat`、`geosite.dat` | 全部 |
 | Caddy 配置 | `/etc/caddy/Caddyfile` | XHTTP、hybrid |
-| HAProxy 配置 | `/etc/haproxy/haproxy.cfg` | XHTTP（`--down-reality`） |
+| HAProxy 配置 | `/etc/haproxy/haproxy.cfg` | XHTTP（单机 `--down-reality`） |
+| realm 程序与配置 | `/usr/local/bin/realm`、`/etc/realm/config.toml` | relay（转发机模式） |
 | 伪装站点目录 | `/var/www/<域名>/` | XHTTP、hybrid |
-| 服务单元 | systemd：`xray.service`、`caddy.service`、`haproxy.service`；OpenRC：`/etc/init.d/xray`、`/etc/init.d/caddy`、`/etc/init.d/haproxy` | 对应方案 |
+| 服务单元 | systemd：`xray.service`、`caddy.service`、`haproxy.service`、`realm.service`；OpenRC：`/etc/init.d/xray`、`/etc/init.d/caddy`、`/etc/init.d/haproxy`、`/etc/init.d/realm` | 对应方案 |
 
 > 重装时不保留旧配置备份；OpenRC 下会先清理旧的多文件 JSON 目录再写入单个 `config.json`。已有伪装站目录里的文件不会被改动。
 
@@ -21,11 +22,13 @@
 **systemd：**
 
 ```bash
-systemctl status xray caddy haproxy --no-pager   # 未用 --down-reality 时省略 haproxy
+systemctl status xray caddy haproxy --no-pager   # 落地机（未用 HAProxy 时省略 haproxy）
+systemctl status realm --no-pager                # 转发机（relay 模式）
 systemctl restart xray
 journalctl -u xray -n 100 --no-pager
 journalctl -u caddy -n 100 --no-pager
 journalctl -u haproxy -n 100 --no-pager
+journalctl -u realm -n 100 --no-pager
 ```
 
 **OpenRC（Alpine）：**
@@ -34,7 +37,8 @@ journalctl -u haproxy -n 100 --no-pager
 rc-service xray status
 rc-service xray restart
 rc-service caddy status
-rc-service haproxy status   # 仅 --down-reality
+rc-service haproxy status   # 仅单机 --down-reality
+rc-service realm status     # 仅 relay 模式
 ```
 
 **配置语法校验与版本查看：**
@@ -72,13 +76,15 @@ ss -lntp 'sport = :80'
 ss -lunp 'sport = :443'   # 使用 HTTP/3（h3）时查 UDP 443
 ```
 
-如果是从 XHTTP / hybrid 切回 REALITY，或从 XHTTP `--down-reality` 切回普通 XHTTP / hybrid，443 被 Caddy 或 HAProxy 占着，先停用不再需要的服务再重跑脚本：
+如果是从 XHTTP / hybrid 切回 REALITY，或从单机 XHTTP `--down-reality` / 转发机模式切回其他方案，443 或 80 被 Caddy、HAProxy 或 realm 占着，先停用不再需要的服务再重跑脚本：
 
 ```bash
 systemctl disable --now caddy                          # systemd（停 Caddy）
 systemctl disable --now haproxy                        # systemd（停 HAProxy）
+systemctl disable --now realm                          # systemd（停 realm）
 rc-service caddy stop && rc-update del caddy default   # OpenRC（停 Caddy）
 rc-service haproxy stop && rc-update del haproxy default # OpenRC（停 HAProxy）
+rc-service realm stop && rc-update del realm default   # OpenRC（停 realm）
 ```
 
 ### 2. 服务正常，但客户端连不上
@@ -99,7 +105,12 @@ rc-service haproxy stop && rc-update del haproxy default # OpenRC（停 HAProxy�
   - **Xray 日志报 `invalid padding`（HTTP 400）或连不上**：客户端内核太老（不支持 2026-07+ 的新混淆字段或 VLESS Encryption），重跑脚本并在高级选项里关闭混淆/加密（或传 `--xpadding-obfs off` / `--vless-enc off`）。
   - **用 mihomo 手动配置**：别忘了把 `client-fingerprint` 设为和链接里 `fp` 一致的值（默认 `chrome`），mihomo 留空会退回原生 Go TLS。
   - **用了 `h3`**：确认云安全组和防火墙放行了 UDP 443、`ss -lunp 'sport = :443'` 能看到 Caddy，且本地网络没拦截 UDP/QUIC。
-  - **用了 `--down-reality`**：确认 `haproxy` 正在运行并监听 443（`ss -lntp 'sport = :443'`）、`xray tls ping <目标域名>:443` 正常，且客户端内核支持 XHTTP `downloadSettings` + REALITY；在开启 SELinux Enforcing 的系统上，若 HAProxy 无法连本机 8443/10443，执行 `setsebool -P haproxy_connect_any 1`。
+  - **用了 `--down-reality`**：单机模式确认 `haproxy` 正在运行并监听 443（`ss -lntp 'sport = :443'`）；多机转发模式确认落地机 `xray` 监听 `10443`（或方案 2 监听 `443`）且转发机 `realm` 监听 `443`；跑 `xray tls ping <目标域名>:443` 确认目标站正常，并确认客户端内核支持 XHTTP `downloadSettings` + REALITY。SELinux Enforcing 下若 HAProxy 无法连本机 8443/10443，执行 `setsebool -P haproxy_connect_any 1`。
+  - **用了多机 `realm` 转发（`--up-relay` / `--down-relay` + `--mode relay`）**：
+    - 确认落地机云安全组已对对应转发机 IP 放行隔离端口（上行 TLS `20443`、下行 TLS `20444`、下行 REALITY `10443`；启用 `h3` 同步放行对应 UDP 端口；方案 3 或方案 2+REALITY 时还需对转发机 IP 放行 `TCP 80`）；
+    - 确认转发机云安全组放行 `TCP 443`（TLS 转发加 `TCP 80`，启用 `--udp` 加 `UDP 443`）；
+    - 转发机 `realm` 报连不上落地机时，在转发机执行 `curl -vk --connect-timeout 5 https://<落地机IP>:<隔离端口>/` 确认网络与白名单已通；
+    - 远端 TLS 域名证书迟迟不签发时，确认 DNS 已指向转发机（灰云）且 `转发机:80 -> 落地机:80` 畅通，再查看落地机 `journalctl -u caddy -n 50`。
 - **经过 Cloudflare CDN**：
   - 死循环重定向 → Cloudflare SSL 模式被设成了 Flexible，改成 **Full (strict)**；
   - 返回 403 或质询页 → 关闭 **Bot Fight Mode** 或给 XHTTP 路径加 WAF 跳过规则；

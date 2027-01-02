@@ -126,6 +126,32 @@ down.example.com.  AAAA  2001:db8::10      # 下行固定走 IPv6（两者也可
 
 ---
 
+## 多机部署：用 realm 端口转发拆分上下行
+
+如果你有多台 VPS，可以把上行入口、下行入口和 Xray 落地拆分到不同服务器上。脚本通过**落地机独立端口隔离 + 转发机 `realm` 端口转发**，一套支持三种常见拓扑：
+
+| 拓扑 | 落地机（跑 Xray + Caddy） | 转发机（跑 `realm`） | 落地机隔离端口 |
+| --- | --- | --- | --- |
+| **方案 1**：A 落地 + B 转发下行 | A 机（承接上行 + 落地） | B 机（转发下行到 A） | 下行 TLS `20444` 或 REALITY `10443` |
+| **方案 2**：B 落地 + A 转发上行 | B 机（承接下行 + 落地） | A 机（转发上行到 B） | 上行 TLS `20443` |
+| **方案 3**：C 落地 + A/B 双转发 | C 机（纯落地，对外不暴露 443） | A 机（上行）+ B 机（下行） | 上行 `20443`、下行 TLS `20444` 或 REALITY `10443` |
+
+**为什么用独立隔离端口？**
+
+- **防止测绘关联**：落地机启用 UFW / firewalld 时，隔离端口（及方案 3 的 80 端口）会自动收紧为**仅放行对应转发机 IP**；落地机还会对隔离端口覆写/隐藏 `Alt-Svc` 并禁用 TLS-ALPN-01，外部扫描不会在两台机之间泄露对方的域名证书或内部端口。
+- **搭配 `--down-reality` 免装 HAProxy**：只要上行或下行交给远端转发机，上行 Caddy 与下行 REALITY 不再争抢落地机的 443 端口，落地机无需 HAProxy，上行还可继续启用 HTTP/3（`--up-alpn h3`），而转发下行 REALITY 的 B 机完全不需要域名、80 端口或伪装站。
+
+### 两步部署流程
+
+1. **先配 DNS**：将每条 TLS 域名指向**实际面对客户端的那台机器**（如果该侧由转发机承接，就解析到转发机 IP；走 CDN 时同样先保持灰云）。
+2. **先在落地机运行 `install.sh`**：选 XHTTP，在向导里选择需要交给转发机承接的方向并填入转发机 IP（非交互用 `--up-relay` / `--down-relay`）。
+   - 落地机直接生成最终的 `vless://` 客户端链接，并打印一条（或两条）**不含任何 UUID/私钥的转发机一键命令**，以及需要放行的云安全组白名单清单。
+   - 由转发机承接的域名证书会等转发机启动后自动签发，落地机不会卡住等待。
+3. **把命令复制到转发机执行**：转发机以 `--mode relay` 自动安装静态 `musl` 版 `realm`（同时支持 TCP 和按需 UDP 443），启动后会在本机轮询确认落地机已完成证书签发且端到端转发通畅。
+4. **收尾**：在落地机放好伪装站（若走了 CDN，确认证书就绪后再在 Cloudflare 切橙云），导入落地机输出的 `vless://` 链接即可。
+
+---
+
 ## 默认开启的保护项与兼容性
 
 为了让节点开箱即用且尽量减少特征，脚本默认打开了几项较新的 Xray 特性。**大多数情况不用改**；只有当你用的是老版本客户端或 mihomo 等第三方内核连不上时，才需要调整对应开关。
@@ -149,7 +175,8 @@ down.example.com.  AAAA  2001:db8::10      # 下行固定走 IPv6（两者也可
 
 - **Caddy 安装来源**：Debian/Ubuntu 用官方 apt 源，Fedora/RHEL 用官方 COPR，Alpine / openSUSE 用系统源。
 - **反代回源**：普通 XHTTP 下 Caddy 直接监听 80 / 443，将 XHTTP 路径以 `h2c`（`flush_interval -1`）转给仅监听 `127.0.0.1:30001` 的 Xray。
-- **下行 REALITY 与 443 分流（`--down-reality`）**：HAProxy 监听 TCP 443 做四层 SNI 透传（不解密 TLS），按 `req.ssl_sni` 将上行域名转给仅监听 `127.0.0.1:8443` 的 Caddy（Caddy 仍监听公网 TCP 80 完成 ACME HTTP-01 自动续期），将外部目标域名转给本机 `127.0.0.1:10443` 的 Xray `reality-down-in` 入站；该入站验签解密后通过 `fallbacks` 把 HTTP/2 流汇聚到同一个 `127.0.0.1:30001` 的 `xhttp-in`（未鉴权探测流量经 `127.0.0.1:4431` `reality-fallback` 严格按 `full:<目标域名>` 回落至真实大站）。启用此模式时仅支持 `h2` 且不允许 `--fingerprint unsafe`。
+- **下行 REALITY 与 443 分流（`--down-reality`）**：单机同时跑上行 TLS 与下行 REALITY 时，HAProxy 监听 TCP 443 做四层 SNI 透传（不解密 TLS），按 `req.ssl_sni` 将上行域名转给仅监听 `127.0.0.1:8443` 的 Caddy（Caddy 仍监听公网 TCP 80 完成 ACME HTTP-01 自动续期），将外部目标域名转给本机 `127.0.0.1:10443` 的 Xray `reality-down-in` 入站；该入站验签解密后通过 `fallbacks` 把 HTTP/2 流汇聚到同一个 `127.0.0.1:30001` 的 `xhttp-in`（未鉴权探测流量经 `127.0.0.1:4431` `reality-fallback` 严格按 `full:<目标域名>` 回落至真实大站）。单机复用 443 时仅支持 `h2`；当上行或下行交给远端 `realm` 转发机（`--up-relay` / `--down-relay`）时，上行 Caddy（`20443`）与下行 REALITY（`443` 或 `10443`）端口天然分离，免装 HAProxy 且上行可用 `--up-alpn h3`。
+- **多机隔离端口与 `realm` 转发**：远端转发侧在落地机 Caddy 使用独立端口（上行 `20443`、下行 `20444`），禁用 TLS-ALPN-01 仅经 80 完成 ACME HTTP-01 并显式把 HTTP 301 回标准 443；未启用 `h3` 时在该端口关闭 `h3`，启用 `h3` 时覆写 `Alt-Svc` 为 `:443`。转发机通过 `zhboner/realm`（静态 `musl` 版）转发 TCP 80/443（及按需 UDP 443），转发 REALITY 时使用 `--no-http` 仅转发 TCP 443。
 - **真实来源 IP**：Xray 配置了 `sockopt.trustedXForwardedFor: ["X-Forwarded-Proto"]`，直连时日志记录真实客户端地址，过 Cloudflare 时记录 Cloudflare 边缘节点地址。
 - **XHTTP 模式**：服务端为 `mode: auto`；直连链接用 `stream-up`，CDN 链接用 `packet-up`（带 `host` 参数，直接换优选 IP 也可用）。
 - **混淆字段**：开启 `--xpadding-obfs on` 时，服务端和客户端 `extra`（含 `downloadSettings.xhttpSettings`）同步写入 `xPaddingObfsMode: true`、`xPaddingMethod: "tokenish"`、`xPaddingPlacement: "header"`、`sessionIDPlacement: "header"`、`seqPlacement: "header"` 及 3 个随机普通风格请求头名。
