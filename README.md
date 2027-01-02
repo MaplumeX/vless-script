@@ -8,8 +8,8 @@
 | | REALITY | XHTTP | hybrid |
 | --- | --- | --- | --- |
 | 协议栈 | VLESS + REALITY + Vision | VLESS + XHTTP + TLS | VLESS Encryption + Vision + XHTTP |
-| 域名 | 不需要 | 两个自有域名（全程 CDN 时一个） | 两个自有域名 |
-| 流量形态 | 单条连接，Xray 直听 443 | 上下行拆成两条连接，Caddy 前置终止 TLS | 上行 IPv6 直连，下行 IPv4 经 Cloudflare + ECH |
+| 域名 | 不需要 | 两个自有域名（全程 CDN 或下行 REALITY 时仅需一个） | 两个自有域名 |
+| 流量形态 | 单条连接，Xray 直听 443 | 上下行拆成两条连接，Caddy 终止 TLS（下行可选 REALITY） | 上行 IPv6 直连，下行 IPv4 经 Cloudflare + ECH |
 | Cloudflare CDN | 不支持 | 可选（上行或全程经过） | 下行固定经过 |
 | 额外前提 | 无 | 无 | 服务器有公网 IPv6；客户端同时有 IPv4 和 IPv6 |
 
@@ -57,7 +57,7 @@ sudo ./install.sh
 运行后按提示选 1 / 2 / 3，填入域名即可（域名只填 `example.com`，不要带 `https://` 或路径）：
 
 - **1. REALITY**：填一个借用的外部目标域名；
-- **2. XHTTP**：选择是否走 Cloudflare，再填上行和下行域名（全程 CDN 只填一个）；
+- **2. XHTTP**：选择是否走 Cloudflare，以及下行用自有域名 TLS 还是 REALITY 偷外部站点（全程 CDN 或下行 REALITY 只填一个自有域名）；
 - **3. hybrid**：填上行域名、下行域名（可选填优选地址）。
 
 所有高级选项（混淆、加密、ALPN、指纹、ECH）都已设好推荐默认值，直接回车即可；如果需要自定义，
@@ -86,16 +86,16 @@ hybrid 所需的特性依赖较新的 Xray 内核（2026-07+）；旧客户端�
 每次运行都会生成新的 UUID 和密钥，旧链接会失效；覆盖已有配置时**不保留备份**（交互模式下会先请你确认）。
 
 - **REALITY → XHTTP / hybrid**，或 **XHTTP ↔ hybrid**：直接重跑脚本选新方案，然后按新方案改 DNS。
-- **XHTTP / hybrid → REALITY**：443 正被 Caddy 占用，先停掉 Caddy 再重跑脚本：
+- **XHTTP / hybrid → REALITY**（或从 **XHTTP 下行 REALITY** 切回普通 XHTTP / hybrid）：443 正被 Caddy 或 HAProxy 占用，先停掉不再需要的服务再重跑脚本：
 
   ```bash
-  systemctl disable --now caddy                          # systemd
-  rc-service caddy stop && rc-update del caddy default   # OpenRC / Alpine
+  systemctl disable --now caddy haproxy                  # systemd（按需只停对应服务）
+  rc-service caddy stop && rc-update del caddy default   # OpenRC / Alpine（如用了 HAProxy 同样停用）
   ```
 
 ## 脚本会改动什么
 
-- 用官方脚本安装或更新 Xray，并按需通过系统包管理器安装 Caddy（systemd 下会移除 Caddy 对 `network-online.target` 的硬依赖，避免重启后起不来）；
+- 用官方脚本安装或更新 Xray，并按需通过系统包管理器安装 Caddy（systemd 下会移除 Caddy 对 `network-online.target` 的硬依赖，避免重启后起不来）；启用 XHTTP 下行 REALITY 时还会安装 HAProxy 做 443 四层 SNI 分流；
 - 下载 Loyalsoldier 的 `geoip.dat` / `geosite.dat`，每周一 04:30 自动更新；
 - 写入配置前自动做语法校验与端口检查；若本机启用了 UFW 或 firewalld，自动放行所需端口；
 - 默认路由规则：**阻断常见广告域名**与**中国大陆域名和 IP**，Google 域名直连，其余流量直连（需要放开可自行修改配置中的 `routing.rules`）。

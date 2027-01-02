@@ -7,7 +7,7 @@ XHTTP 请求转给只监听本机的 Xray，其他所有路径都返回你放好
 
 ## 流量怎么走？
 
-XHTTP 支持三种用法，服务端 Xray 结构完全一样，区别只在域名数量和是否经过 Cloudflare CDN：
+XHTTP 支持三种 CDN 方式；在存在独立直连下行时（不走 CDN 或 `--cdn up`），下行默认走第二个自有域名（Caddy TLS），也可以改用 **`--down-reality` 让下行直连走 REALITY**（通过前置 HAProxy 在 TCP 443 按 SNI 分流，省去下行域名和第二个伪装站）：
 
 ```mermaid
 flowchart LR
@@ -24,17 +24,27 @@ flowchart LR
         D2 <-->|"h2c"| X2["本机 Xray"]
     end
 
-    subgraph M3["3. 全程 CDN（--cdn full · 一个域名）"]
-        C3["客户端"] <-->|"上下行数据 · cdn.example.com"| CF3["Cloudflare CDN"]
-        CF3 <--> D3["本机 Caddy"]
-        D3 <-->|"h2c"| X3["本机 Xray"]
+    subgraph M3["3. 上行 CDN、下行 REALITY（--cdn up --down-reality · 一个自有域名）"]
+        C3["客户端"] -->|"上行 · up.example.com"| CF3["Cloudflare CDN"]
+        CF3 -->|"TCP 443"| H3["本机 HAProxy (SNI 分流)"]
+        H3 -->|"SNI=上行域名"| D3["本机 Caddy (8443)"]
+        D3 -->|"h2c"| X3["本机 Xray (xhttp-in)"]
+        X3 -->|"fallbacks ← reality-down-in (10443)"| H3
+        H3 -->|"下行 · SNI=外部大站"| C3
+    end
+
+    subgraph M4["4. 全程 CDN（--cdn full · 一个域名）"]
+        C4["客户端"] <-->|"上下行数据 · cdn.example.com"| CF4["Cloudflare CDN"]
+        CF4 <--> D4["本机 Caddy"]
+        D4 <-->|"h2c"| X4["本机 Xray"]
     end
 ```
 
-| 方式 | 需要几个域名 | 输出的链接 | 适合什么场景 |
+| 方式 | 需要几个自有域名 | 输出的链接 | 适合什么场景 |
 | --- | --- | --- | --- |
 | 不走 CDN（默认） | 2 个（都灰云） | 分离直连 | 线路本身好，只想用真实证书并拆分上下行 |
 | 上行 CDN、下行直连（`--cdn up`） | 2 个（上行橙云、下行灰云） | 分离直连 + 上行 CDN + 全程 CDN 应急 | 上下行目标 IP 和路径都不同，大流量仍直连；IP 被封还能切应急链接 |
+| **上行 TLS/CDN、下行 REALITY（`--down-reality`）** | **1 个**（另借 1 个外部大站 SNI） | 同上（不走 CDN 输出 1 条，`--cdn up` 输出 3 条） | 上行过 CDN 或直连 TLS，大流量下行直连 REALITY，省去第二个域名和伪装站 |
 | 全程 CDN（`--cdn full`） | 1 个（橙云） | 全程 CDN | 服务器 IP 已被封，或不想暴露真实 IP |
 
 ---
@@ -44,11 +54,11 @@ flowchart LR
 ### 1. 准备域名和端口
 
 - **域名解析**：准备两个不同的域名（可以是同一主域名下的两个子域名，如 `up.example.com` 和
-  `down.example.com`；全程 CDN 只需一个），添加指向服务器 IP 的 `A` 或 `AAAA` 记录。
+  `down.example.com`；全程 CDN 或使用 `--down-reality` 时只需一个自有域名），添加指向服务器 IP 的 `A` 或 `AAAA` 记录。若下行走 REALITY，再选一个支持 TLS 1.3 + HTTP/2 的外部目标域名（不要解析到本机，且不能与上行域名相同）。
 - **先保持灰云**：如果域名托管在 Cloudflare，**安装前必须设为灰云（仅 DNS）**，否则 Caddy 无法完成
   ACME 验证签发证书。
-- **安全组端口**：放行 **TCP 80、TCP 443**（若准备使用 HTTP/3，再放行 **UDP 443**）。80 和 443 不能被
-  Caddy 以外的程序占用（原来装了 REALITY 时，脚本会自动把 Xray 迁到本机端口）。
+- **安全组端口**：放行 **TCP 80、TCP 443**（若准备使用 HTTP/3，再放行 **UDP 443**；使用 `--down-reality` 时仅支持 `h2`，不需要 UDP 443）。80 和 443 不能被
+  Caddy / HAProxy 以外的程序占用（原来装了 REALITY 时，脚本会自动把 Xray 迁到本机端口）。
 
 ### 2. 运行安装
 
@@ -56,17 +66,16 @@ flowchart LR
 curl -fsSL https://raw.githubusercontent.com/MaplumeX/vless-script/main/install.sh | sudo bash
 ```
 
-选 **2（XHTTP）**，按提示选 CDN 方式并填入域名。脚本会检查 DNS、装好 Xray 和 Caddy，并等待 HTTPS
-证书就绪，最后输出 `vless://` 导入链接。
+选 **2（XHTTP）**，按提示选 CDN 方式、下行方式（自有域名 TLS 或 REALITY 偷外部站点）并填入域名。脚本会检查 DNS、装好 Xray 和 Caddy（下行选 REALITY 时一并装好 HAProxy），等待 HTTPS 证书就绪，最后输出 `vless://` 导入链接。
 
 ### 3. 放置伪装站点
 
-脚本只为每个域名创建一个空目录 `/var/www/<域名>/`（首页直接访问会返回 404）；如果目录里已有文件，
+脚本只为每个自有域名创建一个空目录 `/var/www/<域名>/`（首页直接访问会返回 404）；如果目录里已有文件，
 脚本不会改动。
 
 为了避免所有用户共享同一套可识别的默认模板，伪装页需要你自己放（或交给 AI Agent 生成）：
 
-- 两个域名放**风格与主题完全不同**的多页面静态站点，且不要互相链接；全程 CDN 放一个即可；
+- 双域名时放**风格与主题完全不同**的多页面静态站点，且不要互相链接；全程 CDN 或下行 REALITY 只需放一个；
 - 放完后确保 Caddy 用户有读取权限：
 
   ```bash
@@ -139,7 +148,8 @@ down.example.com.  AAAA  2001:db8::10      # 下行固定走 IPv6（两者也可
 <summary>展开查看 Caddy / Xray 内部配置约定</summary>
 
 - **Caddy 安装来源**：Debian/Ubuntu 用官方 apt 源，Fedora/RHEL 用官方 COPR，Alpine / openSUSE 用系统源。
-- **反代回源**：Caddy 监听 80 / 443，将 XHTTP 路径以 `h2c`（`flush_interval -1`）转给仅监听 `127.0.0.1:30001` 的 Xray。
+- **反代回源**：普通 XHTTP 下 Caddy 直接监听 80 / 443，将 XHTTP 路径以 `h2c`（`flush_interval -1`）转给仅监听 `127.0.0.1:30001` 的 Xray。
+- **下行 REALITY 与 443 分流（`--down-reality`）**：HAProxy 监听 TCP 443 做四层 SNI 透传（不解密 TLS），按 `req.ssl_sni` 将上行域名转给仅监听 `127.0.0.1:8443` 的 Caddy（Caddy 仍监听公网 TCP 80 完成 ACME HTTP-01 自动续期），将外部目标域名转给本机 `127.0.0.1:10443` 的 Xray `reality-down-in` 入站；该入站验签解密后通过 `fallbacks` 把 HTTP/2 流汇聚到同一个 `127.0.0.1:30001` 的 `xhttp-in`（未鉴权探测流量经 `127.0.0.1:4431` `reality-fallback` 严格按 `full:<目标域名>` 回落至真实大站）。启用此模式时仅支持 `h2` 且不允许 `--fingerprint unsafe`。
 - **真实来源 IP**：Xray 配置了 `sockopt.trustedXForwardedFor: ["X-Forwarded-Proto"]`，直连时日志记录真实客户端地址，过 Cloudflare 时记录 Cloudflare 边缘节点地址。
 - **XHTTP 模式**：服务端为 `mode: auto`；直连链接用 `stream-up`，CDN 链接用 `packet-up`（带 `host` 参数，直接换优选 IP 也可用）。
 - **混淆字段**：开启 `--xpadding-obfs on` 时，服务端和客户端 `extra`（含 `downloadSettings.xhttpSettings`）同步写入 `xPaddingObfsMode: true`、`xPaddingMethod: "tokenish"`、`xPaddingPlacement: "header"`、`sessionIDPlacement: "header"`、`seqPlacement: "header"` 及 3 个随机普通风格请求头名。

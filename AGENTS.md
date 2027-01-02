@@ -5,6 +5,7 @@
 - `reality`：VLESS + REALITY + Vision，Xray 直接监听 443；
 - `xhttp`：VLESS + XHTTP + TLS，由 Caddy 在前面终止 TLS。上行和下行通常分别走两个域名，
   也可以让上行或全程经过 Cloudflare CDN（`--cdn up|full`），并可选 ECH；
+  存在独立直连下行时还可用 `--down-reality` 让下行直连走 REALITY（由 HAProxy 在 TCP 443 按 SNI 分流）；
 - `hybrid`：服务端结构同 `xhttp`，VLESS 层固定启用 VLESS Encryption 和 Vision；上行经 IPv6 直连，
   下行经 IPv4 走 Cloudflare 并启用 ECH。
 
@@ -22,7 +23,7 @@
 或者排查节点连不上的问题：**先完整阅读 [`skills/vless-deploy/SKILL.md`](skills/vless-deploy/SKILL.md)，
 再按其中的步骤执行**。其中几条硬性要求：
 
-- 只有用户明确同意后，才能使用 `--force` / `--force-xray` / `--force-caddy` 或停用 Caddy；
+- 只有用户明确同意后，才能使用 `--force` / `--force-xray` / `--force-caddy` / `--force-haproxy` 或停用 Caddy / HAProxy；
 - `vless://` 导入链接属于凭据，只交给用户本人，不要写入任何文件、记忆或日志；
 - 两个域名的伪装站必须各不相同，并且每次部署都要重新创作。
 
@@ -33,7 +34,7 @@
 - 兼容 Alpine 上的 BusyBox 和 OpenRC：`mktemp` 模板的 `XXXXXX` 必须放在末尾；
   不要依赖 GNU 专有的参数。
 - 面向用户的输出使用中文，统一经过 `info` / `warn` / `die` 打印。
-- 改完至少运行 `bash -n install.sh`。生成的配置应当可以通过 `xray run -test` 和
-  `caddy validate --adapter caddyfile` 的校验。
+- 改完至少运行 `bash -n install.sh`。生成的配置应当可以通过 `xray run -test`、
+  `caddy validate --adapter caddyfile` 和（启用 `--down-reality` 时）`haproxy -c -f` 的校验。
 - 新增或修改参数和行为时，按上面的文档职责分别更新对应文件（一般先更新 `docs/cli-reference.md`，
   再按需同步人类指南和 `skills/vless-deploy/SKILL.md`）。

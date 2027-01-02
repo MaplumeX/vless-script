@@ -10,7 +10,7 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 ## 硬性红线
 
-1. **禁止未授权破坏**：只有在用户明确同意后，才能传 `--force` / `--force-xray` / `--force-caddy`，或停用 Caddy；不要擅自杀占用端口的进程；不要覆盖非空的 `/var/www/<域名>` 目录。
+1. **禁止未授权破坏**：只有在用户明确同意后，才能传 `--force` / `--force-xray` / `--force-caddy` / `--force-haproxy`，或停用 Caddy / HAProxy；不要擅自杀占用端口的进程；不要覆盖非空的 `/var/www/<域名>` 目录。
 2. **凭据零落盘**：`--json` 输出包含 `vless://` 链接和密钥，**禁止写入文件、仓库、记忆或日志，禁止发给第三方**；只把 `links` 中的导入链接原样交给用户。
 3. **禁止索要 Cloudflare 凭据**：不要向用户索要 Cloudflare 账号或 API Token，由用户自行按清单在控制台操作。
 4. **不在本机误跑**：不确定目标主机时先问用户，绝不在本地开发机上执行安装。
@@ -36,7 +36,7 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 
 用户没指定方案时，用三句话帮其选择：
 - **REALITY**（`--mode reality`）：无域名、最快，借用外部站点 TLS；
-- **XHTTP**（`--mode xhttp`）：自有真实证书、上下行可拆两域名，可选 `--cdn up` 或 `--cdn full`（Cloudflare）；
+- **XHTTP**（`--mode xhttp`）：自有真实证书、上下行可拆两域名，可选 `--cdn up` 或 `--cdn full`（Cloudflare）；下行也可改用 `--down-reality` 借用外部大站（HAProxy 在 TCP 443 按 SNI 分流，省去下行域名和第二个伪装站）；
 - **hybrid**（`--mode hybrid`）：上行 IPv6 直连、下行 IPv4 经 Cloudflare + ECH，上下行最难关联，但下行全走 CF 免费套餐且要求服务器有公网 IPv6、客户端同时有 IPv4 和 IPv6。
 
 收集参数时的关键确认项（详细参数见 `docs/cli-reference.md`）：
@@ -44,7 +44,7 @@ description: 使用本仓库的 install.sh 在 Linux 服务器上部署、重装
 - **REALITY**：需要一个外部目标域名 `--domain`（不需要解析到本机）；NAT / 多出口环境可用 `--address` 指定连接地址；不能用 `--fingerprint unsafe`。
 - **XHTTP / hybrid 部署前必问**：
   1. **客户端与内核版本**：默认启用 XHTTP 混淆（`--xpadding-obfs on`），走 CDN 时还默认启用 ECH 与 VLESS Encryption + Vision，需要较新的 Xray 内核（**2026-07+**，如新版 v2rayN / v2rayNG）。如果用户用旧客户端或 mihomo，XHTTP 应提前确认是否加 `--xpadding-obfs off` / `--vless-enc off` / `--no-ech`（关闭 `--vless-enc` 时提醒用户 Cloudflare 可见 UUID 和目标地址）；hybrid 固定启用上述全部特性，不支持关闭。
-  2. **DNS 准备**：执行前所有域名必须保持 **灰云（仅 DNS）**。`hybrid` 上行域名只配 `AAAA`、下行域名只配 `A`（建议不同主域名），可选 IPv4 `--cdn-address`。
+  2. **DNS 准备**：执行前所有自有域名必须保持 **灰云（仅 DNS）**。使用 `--down-reality` 时只需解析上行域名，另选一个与上行域名不同的外部目标域名（不要解析到本机），仅支持 `h2` 且不能用 `--fingerprint unsafe`；`hybrid` 上行域名只配 `AAAA`、下行域名只配 `A`（建议不同主域名），可选 IPv4 `--cdn-address`。
   3. **ALPN 与指纹（仅用户主动提出时提醒）**：启用 `h3`（`--alpn`/`--up-alpn`/`--down-alpn`）时提醒放行 UDP 443，且 uTLS 指纹对 `h3` 不生效；要求 `--fingerprint unsafe` 时提醒官方不推荐且走 CDN 易被风控。
 
 ---
@@ -60,11 +60,12 @@ sudo bash ./install.sh --check --json --mode <reality|xhttp|hybrid> <已确定�
 按返回的 JSON 处理（stderr 为日志，stdout 为单行 JSON）：
 
 - `blockers` 非空（退出码 1）：必须先向用户汇报并解决：
-  - 443 被 Caddy 占着且要切回 REALITY：征得用户明确同意后才执行 `systemctl disable --now caddy`（OpenRC：`rc-service caddy stop && rc-update del caddy default`）；
+  - 443 被 Caddy 或 HAProxy 占着（如切回 REALITY，或从 `--down-reality` 切回普通 XHTTP / hybrid）：征得用户明确同意后才执行对应的停用命令（systemd：`systemctl disable --now caddy` / `haproxy`；OpenRC：`rc-service <服务> stop && rc-update del <服务> default`）；
   - `hybrid` 缺公网 IPv6 或端口被其他程序占用：告知用户具体原因/进程，不要擅自杀进程。
 - `overwrite_required` 与 `existing`：
   - `overwrite_required.xray` 为 `true`：已有 Xray 配置；
   - `overwrite_required.caddy` 为 `true`：存在**非本脚本生成**的 `/etc/caddy/Caddyfile`（可能跑着用户其他网站，必须单独重点提醒）；
+  - `overwrite_required.haproxy` 为 `true`：存在**非本脚本生成**的 `/etc/haproxy/haproxy.cfg`（可能跑着用户其他转发规则，必须单独重点提醒）；
   - `existing.non_empty_site_dirs` 非空：已有伪装站目录内有文件，不要擅自覆盖。
 - `warnings` 与 `detected`：把 DNS 不匹配、REALITY 目标站检查提醒，以及需要放行的云安全组端口（REALITY：TCP 443；XHTTP：TCP 80/443；hybrid：IPv4 + IPv6 的 TCP 80/443；启用 `h3` 时加对应 UDP 443）一并告知用户。
 
@@ -79,9 +80,10 @@ sudo bash ./install.sh --json --mode <reality|xhttp|hybrid> <参数...>
 ```
 
 - **细粒度覆盖授权**：只在用户明确同意后才加覆盖参数，不要自动重试追加：
-  - 仅同意覆盖 Xray、保留非托管 Caddyfile → 只加 `--force-xray`；
+  - 仅同意覆盖 Xray、保留非托管 Caddy / HAProxy → 只加 `--force-xray`；
   - 仅同意覆盖非托管 Caddyfile → 加 `--force-caddy`；
-  - 两者均明确同意 → 加 `--force`。
+  - 仅同意覆盖非托管 HAProxy 配置 → 加 `--force-haproxy`；
+  - 全部明确同意 → 加 `--force`。
 - **跳过证书等待**：若已知 DNS 未生效或仅预部署，可加 `--skip-https-check` 避免等待 90 秒，并在汇报时明确说明证书状态。
 - **直接读取 JSON 结果**：从 `links`、`credentials.xhttp_path`、`files.site_dirs`、`checks.https`、`checks.udp_443_listening`、`warnings` 获取结果，无需解析终端文本或额外 `grep` 配置。
 
@@ -165,9 +167,9 @@ done
 ## 6. 部署后健康检查与汇报
 
 确认服务运行且配置有效：
-- `systemctl status xray caddy --no-pager`（OpenRC：`rc-service xray status`、`rc-service caddy status`）；
+- `systemctl status xray caddy haproxy --no-pager`（未用 `--down-reality` 时省略 `haproxy`；OpenRC 分别运行 `rc-service <服务> status`）；
 - `/usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json`；
-- XHTTP / hybrid 再跑 `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`；
+- XHTTP / hybrid 再跑 `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`；使用 `--down-reality` 时另跑 `haproxy -c -f /etc/haproxy/haproxy.cfg`；
 - 若本地测 XHTTP 反代，`curl --resolve <域名>:443:127.0.0.1 https://<域名><path>/x` 返回 502 说明 Xray 未启动。
 
 最后简明向用户汇报：

@@ -16,9 +16,14 @@ readonly CONFIG_FILE="${CONFIG_DIR}/config.json"
 readonly ASSET_DIR="/usr/local/share/xray"
 readonly CADDY_FILE="/etc/caddy/Caddyfile"
 readonly CADDY_MARK="# Managed by vless-reality install.sh"
+readonly HAPROXY_FILE="/etc/haproxy/haproxy.cfg"
+readonly HAPROXY_MARK="# Managed by vless-reality install.sh"
 readonly SITE_ROOT="/var/www"
 readonly PORT="443"
 readonly XHTTP_LOCAL_PORT="30001"
+readonly CADDY_LOCAL_HTTPS_PORT="8443"
+readonly REALITY_LOCAL_PORT="10443"
+readonly REALITY_FALLBACK_PORT="4431"
 readonly VISION_FLOW="xtls-rprx-vision"
 readonly DEFAULT_ECH_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 readonly FINGERPRINTS="chrome firefox safari ios android edge 360 qq random randomized randomizednoalpn unsafe"
@@ -28,6 +33,7 @@ mode=""
 reality_domain=""
 up_domain=""
 down_domain=""
+down_reality=""
 server_address=""
 fingerprint="chrome"
 fingerprint_set="false"
@@ -60,6 +66,7 @@ mode_cli="false"
 domain_cli="false"
 up_domain_cli="false"
 down_domain_cli="false"
+down_reality_cli="false"
 address_cli="false"
 cdn_mode_cli="false"
 cdn_address_cli="false"
@@ -74,6 +81,7 @@ skip_https_check_cli="false"
 force="false"
 force_xray="false"
 force_caddy="false"
+force_haproxy="false"
 non_interactive="false"
 skip_https_check="false"
 check_only="false"
@@ -85,6 +93,7 @@ apt_updated="false"
 init_system=""
 existing_xray="false"
 existing_caddy="none"
+existing_haproxy="none"
 non_empty_site_dirs=()
 preflight_blockers=()
 collected_warnings=()
@@ -110,6 +119,7 @@ config_tmp_dir=""
 asset_tmp_dir=""
 caddy_tmp_dir=""
 caddy_unit_tmp=""
+haproxy_tmp_dir=""
 
 cleanup() {
   [[ -z "${installer_tmp}" ]] || rm -f -- "${installer_tmp}"
@@ -118,6 +128,7 @@ cleanup() {
   [[ -z "${asset_tmp_dir}" ]] || rm -rf -- "${asset_tmp_dir}"
   [[ -z "${caddy_tmp_dir}" ]] || rm -rf -- "${caddy_tmp_dir}"
   [[ -z "${caddy_unit_tmp}" ]] || rm -f -- "${caddy_unit_tmp}"
+  [[ -z "${haproxy_tmp_dir}" ]] || rm -rf -- "${haproxy_tmp_dir}"
 }
 trap cleanup EXIT
 
@@ -228,6 +239,10 @@ usage() {
                        [--cdn up [--cdn-address 104.16.0.1] [--no-ech]] [--vless-enc on|off]
                        [--xpadding-obfs on|off] [--alpn h2|h3] [--up-alpn h2|h3] [--down-alpn h2|h3]
                        [--fingerprint chrome] [--skip-https-check] [--force]
+  sudo bash install.sh --non-interactive --mode xhttp --up-domain up.example.com --down-reality www.example.com
+                       [--cdn up [--cdn-address 104.16.0.1] [--no-ech]] [--address 203.0.113.10]
+                       [--vless-enc on|off] [--xpadding-obfs on|off] [--fingerprint chrome]
+                       [--skip-https-check] [--force]
   sudo bash install.sh --non-interactive --mode xhttp --cdn full --domain cdn.example.com
                        [--cdn-address 104.16.0.1] [--no-ech] [--vless-enc on|off]
                        [--xpadding-obfs on|off] [--alpn h2|h3] [--skip-https-check] [--force]
@@ -238,18 +253,22 @@ usage() {
 
 参数：
   -m, --mode           安装方案：reality（VLESS + REALITY + Vision）、
-                       xhttp（VLESS + XHTTP + TLS，Caddy 前置）或
+                       xhttp（VLESS + XHTTP + TLS，Caddy 前置；下行可选 REALITY）或
                        hybrid（VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，
                        下行 IPv4 经 Cloudflare + ECH）
   -d, --domain         REALITY 伪装站点域名；xhttp 且 --cdn full 时为经过 Cloudflare 的域名
                        （不要带协议、端口或路径）
-  -a, --address        REALITY 模式下客户端连接的服务器公网 IP 或域名；默认自动探测
+  -a, --address        REALITY 或 xhttp --down-reality 下客户端直连的服务器公网 IP 或域名；
+                       默认自动探测
       --up-domain      xhttp / hybrid 的上行域名（需解析到本机；hybrid 只配 AAAA）
       --down-domain    xhttp / hybrid 的下行域名（需解析到本机，且与上行域名不同；
-                       hybrid 只配 A，安装后切换为橙云）
+                       hybrid 只配 A，安装后切换为橙云；与 --down-reality 互斥）
+      --down-reality   xhttp 模式下让下行直连走 REALITY，填借用的外部目标域名（不要解析到本机，
+                       且不能与 --up-domain 相同）；通过 HAProxy 在 443 按 SNI 分流复用端口，
+                       仅支持 h2，与 --down-domain / --cdn full / --down-alpn / --fingerprint unsafe 互斥
       --cdn            xhttp 模式的 CDN（Cloudflare）方式：
-                         none  两个域名都直连（默认）
-                         up    上行域名经过 CDN、下行域名直连，另输出全程 CDN 应急链接
+                         none  上行和下行都直连（默认）
+                         up    上行域名经过 CDN、下行直连，另输出全程 CDN 应急链接
                          full  只用一个域名，上下行都经过 CDN
       --cdn-address    CDN 链接使用的优选 IP 或优选域名；默认使用经过 CDN 的域名
                        （hybrid 只接受 IPv4 优选 IP 或域名）
@@ -266,15 +285,18 @@ usage() {
                        所有链接一起生效，需要较新的 Xray 内核（2026-07+）。hybrid 固定启用
       --fingerprint    写入导入链接的客户端 TLS 指纹，默认 chrome；可选 chrome、firefox、
                        safari、ios、android、edge、360、qq、random、randomized、
-                       randomizednoalpn，以及仅 xhttp / hybrid 可用的 unsafe（原生 Go TLS，
-                       经过 CDN 时不建议）
+                       randomizednoalpn，以及仅非 REALITY 的 xhttp / hybrid 可用的 unsafe
+                       （原生 Go TLS，经过 CDN 时不建议）
       --alpn           xhttp / hybrid 客户端连接的 ALPN（h2 或 h3，默认 h2），同时作用于上行和下行；
-                       h3 走 HTTP/3（QUIC / UDP 443），uTLS 指纹对 h3 连接不生效
+                       h3 走 HTTP/3（QUIC / UDP 443），uTLS 指纹对 h3 连接不生效；
+                       使用 --down-reality 时仅支持 h2
       --up-alpn        仅设置上行连接的 ALPN（h2 或 h3），覆盖 --alpn
-      --down-alpn      仅设置下行连接的 ALPN（h2 或 h3），覆盖 --alpn；--cdn full 时不可用
-  -f, --force          无交互覆盖已有 Xray 配置与非本脚本生成的 Caddy 配置（不保留备份）
-      --force-xray     仅允许无交互覆盖已有 Xray 配置（保留对非托管 Caddy 配置的保护）
+      --down-alpn      仅设置下行连接的 ALPN（h2 或 h3），覆盖 --alpn；
+                       --cdn full 或 --down-reality 时不可用
+  -f, --force          无交互覆盖已有 Xray 配置、非本脚本生成的 Caddy 配置与 HAProxy 配置（不保留备份）
+      --force-xray     仅允许无交互覆盖已有 Xray 配置（保留对非托管 Caddy / HAProxy 配置的保护）
       --force-caddy    仅允许无交互覆盖非本脚本生成的 Caddy 配置
+      --force-haproxy  仅允许无交互覆盖非本脚本生成的 HAProxy 配置（仅 xhttp --down-reality）
       --non-interactive
                        禁止所有交互提示（适合脚本或 AI agent）；未指定的可选参数采用默认值，
                        缺少必填参数或存在未授权覆盖时直接报错退出
@@ -327,6 +349,12 @@ while (($# > 0)); do
       (($# >= 2)) || die "$1 缺少参数"
       down_domain="$(trim "$2")"
       down_domain_cli="true"
+      shift 2
+      ;;
+    --down-reality)
+      (($# >= 2)) || die "$1 缺少参数"
+      down_reality="$(trim "$2")"
+      down_reality_cli="true"
       shift 2
       ;;
     --cdn)
@@ -412,6 +440,10 @@ while (($# > 0)); do
       force_caddy="true"
       shift
       ;;
+    --force-haproxy)
+      force_haproxy="true"
+      shift
+      ;;
     --non-interactive)
       non_interactive="true"
       shift
@@ -480,10 +512,26 @@ validate_ech_config() {
   [[ -n "$cfg" && ${#cfg} -le 2048 && "$cfg" =~ $pattern ]]
 }
 
+uses_down_reality() {
+  [[ "$mode" == "xhttp" && -n "$down_reality" ]]
+}
+
+uses_reality() {
+  [[ "$mode" == "reality" ]] || uses_down_reality
+}
+
+reality_target_domain() {
+  if [[ "$mode" == "reality" ]]; then
+    printf '%s' "$reality_domain"
+  else
+    printf '%s' "$down_reality"
+  fi
+}
+
 validate_fingerprint_value() {
   local fp="$1"
   [[ " ${FINGERPRINTS} " == *" ${fp} "* ]] || return 1
-  if [[ "$mode" == "reality" && "$fp" == "unsafe" ]]; then
+  if uses_reality && [[ "$fp" == "unsafe" ]]; then
     return 2
   fi
   return 0
@@ -541,6 +589,10 @@ can_overwrite_caddy() {
   [[ "$force" == "true" || "$force_caddy" == "true" ]]
 }
 
+can_overwrite_haproxy() {
+  [[ "$force" == "true" || "$force_haproxy" == "true" ]]
+}
+
 urlencode() {
   local LC_ALL=C
   local str="$1" out="" c i
@@ -591,7 +643,7 @@ select_mode() {
       reality | xhttp | hybrid) ;;
       *) die "未知安装方案：${mode}（可选 reality、xhttp 或 hybrid）" ;;
     esac
-  elif [[ "$cdn_mode_cli" == "true" || "$up_domain_cli" == "true" || "$down_domain_cli" == "true" ]]; then
+  elif [[ "$cdn_mode_cli" == "true" || "$up_domain_cli" == "true" || "$down_domain_cli" == "true" || "$down_reality_cli" == "true" ]]; then
     mode="xhttp"
   elif [[ "$domain_cli" == "true" ]]; then
     mode="reality"
@@ -601,7 +653,7 @@ select_mode() {
 
 请选择安装方案：
   1. VLESS + REALITY + Vision（Xray 直接监听 443，借用目标站点的 TLS）
-  2. VLESS + XHTTP + TLS（Caddy 前置终止 TLS；可上下行分离，也可经过 Cloudflare CDN）
+  2. VLESS + XHTTP + TLS（Caddy 前置终止 TLS；可上下行分离、可过 Cloudflare CDN，下行可选 REALITY）
   3. VLESS Encryption + Vision + XHTTP：上行 IPv6 直连，下行 IPv4 经 Cloudflare + ECH
      （需要两个域名和本机公网 IPv6）
 
@@ -622,6 +674,7 @@ EOF
     local -a bad_flags=()
     [[ "$up_domain_cli" != "true" ]] || bad_flags+=(--up-domain)
     [[ "$down_domain_cli" != "true" ]] || bad_flags+=(--down-domain)
+    [[ "$down_reality_cli" != "true" ]] || bad_flags+=(--down-reality)
     [[ "$cdn_mode_cli" != "true" ]] || bad_flags+=(--cdn)
     [[ "$cdn_address_cli" != "true" ]] || bad_flags+=(--cdn-address)
     [[ "$ech_on_cli" != "true" ]] || bad_flags+=(--ech)
@@ -640,6 +693,7 @@ EOF
     local -a bad_flags=()
     [[ "$domain_cli" != "true" ]] || bad_flags+=(--domain)
     [[ "$address_cli" != "true" ]] || bad_flags+=(--address)
+    [[ "$down_reality_cli" != "true" ]] || bad_flags+=(--down-reality)
     [[ "$cdn_mode_cli" != "true" ]] || bad_flags+=(--cdn)
     [[ "$ech_off_cli" != "true" ]] || bad_flags+=(--no-ech)
     if [[ "$vless_enc_cli" == "true" ]]; then
@@ -664,7 +718,12 @@ EOF
     vless_enc="on"
     xpadding_obfs="on"
   else
-    [[ "$address_cli" != "true" ]] || die "xhttp 方案不接受 --address（仅用于 reality 方案）。"
+    if [[ "$down_domain_cli" == "true" && "$down_reality_cli" == "true" ]]; then
+      die "--down-domain 与 --down-reality 不能同时使用。"
+    fi
+    if [[ "$address_cli" == "true" && "$down_domain_cli" == "true" ]]; then
+      die "xhttp 方案仅在使用 --down-reality 时接受 --address。"
+    fi
     [[ "$ech_config_set" != "true" ]] || ech="true"
   fi
 
@@ -722,12 +781,12 @@ prompt_cdn_mode() {
       *) die "未知 CDN 方式：${cdn_mode}（可选 none、up 或 full）" ;;
     esac
   elif is_interactive; then
-    if [[ "$down_domain_cli" == "true" ]]; then
+    if [[ "$down_domain_cli" == "true" || "$down_reality_cli" == "true" ]]; then
       cat >/dev/tty <<'MENU'
 
-请选择 CDN（Cloudflare）方式（已指定 --down-domain，不能选择全程单域名 CDN）：
-  1. 不走 CDN，上下行两个域名都直连（默认）
-  2. 上行走 CDN、下行直连（两个域名）
+请选择 CDN（Cloudflare）方式（已指定独立下行，不能选择全程单域名 CDN）：
+  1. 不走 CDN，上下行都直连（默认）
+  2. 上行走 CDN、下行直连
 
 MENU
       while [[ -z "$cdn_mode" ]]; do
@@ -742,8 +801,8 @@ MENU
       cat >/dev/tty <<'MENU'
 
 请选择 CDN（Cloudflare）方式：
-  1. 不走 CDN，上下行两个域名都直连（默认）
-  2. 上行走 CDN、下行直连（两个域名）
+  1. 不走 CDN，上下行都直连（默认）
+  2. 上行走 CDN、下行直连
   3. 全程走 CDN（一个域名，上下行都经过 Cloudflare）
 
 MENU
@@ -762,19 +821,23 @@ MENU
   fi
 
   if [[ "$cdn_mode" == "none" ]]; then
-    [[ "$domain_cli" != "true" ]] || die "--domain 仅用于 reality 方案或 xhttp 的 --cdn full，不适用于直连 xhttp（请使用 --up-domain 和 --down-domain）。"
+    [[ "$domain_cli" != "true" ]] || die "--domain 仅用于 reality 方案或 xhttp 的 --cdn full，不适用于直连 xhttp（请使用 --up-domain 和 --down-domain / --down-reality）。"
     [[ "$cdn_address_cli" != "true" ]] || die "--cdn-address 需要与 --cdn up 或 --cdn full 一起使用。"
     [[ "$ech_on_cli" != "true" && "$ech_off_cli" != "true" && "$ech_config_set" != "true" ]] ||
       die "--ech/--no-ech/--ech-config 需要与 --cdn up 或 --cdn full 一起使用。"
   elif [[ "$cdn_mode" == "up" ]]; then
-    [[ "$domain_cli" != "true" ]] || die "--cdn up 需要两个域名，请使用 --up-domain 和 --down-domain，不要使用 --domain。"
+    [[ "$domain_cli" != "true" ]] || die "--cdn up 请使用 --up-domain 与 --down-domain（或 --down-reality），不要使用 --domain。"
   elif [[ "$cdn_mode" == "full" ]]; then
     [[ "$down_domain_cli" != "true" ]] || die "--cdn full 只使用一个域名，不接受 --down-domain。"
+    [[ "$down_reality_cli" != "true" ]] || die "--cdn full 不使用独立下行连接，不能与 --down-reality 同时使用。"
+    [[ "$address_cli" != "true" ]] || die "xhttp 方案仅在使用 --down-reality 时接受 --address。"
     [[ "$down_alpn_cli" != "true" ]] || die "--cdn full 不使用独立下行连接，不接受 --down-alpn。"
   fi
 }
 
 prompt_xhttp_domains() {
+  local choice="" down_mode=""
+
   if [[ "$cdn_mode" == "full" ]]; then
     local norm_d="" norm_u=""
     [[ "$domain_cli" != "true" ]] || norm_d="$(normalize_domain "$reality_domain")"
@@ -792,6 +855,7 @@ prompt_xhttp_domains() {
       prompt_xhttp_domain up_domain "请输入经过 Cloudflare 的域名（例如 cdn.example.com）: " --domain false
     fi
     down_domain=""
+    down_reality=""
     reality_domain=""
     site_domains=("$up_domain")
     return 0
@@ -799,6 +863,62 @@ prompt_xhttp_domains() {
 
   prompt_xhttp_domain up_domain "请输入上行域名（例如 up.example.com）: " --up-domain "$up_domain_cli"
 
+  if [[ "$mode" == "xhttp" ]]; then
+    if [[ "$down_reality_cli" == "true" ]]; then
+      down_mode="reality"
+    elif [[ "$down_domain_cli" == "true" ]]; then
+      down_mode="tls"
+    elif is_interactive; then
+      if [[ "$address_cli" == "true" ]]; then
+        down_mode="reality"
+      else
+        cat >/dev/tty <<'MENU'
+
+请选择下行连接方式：
+  1. 自有域名 + Caddy TLS（默认，需要第二个域名和伪装站）
+  2. REALITY 偷外部站点（省去下行域名和伪装站，通过 HAProxy 在 443 按 SNI 分流）
+
+MENU
+        while [[ -z "$down_mode" ]]; do
+          prompt_read choice "请输入数字 [1-2，默认 1]: "
+          case "$choice" in
+            "" | 1) down_mode="tls" ;;
+            2) down_mode="reality" ;;
+            *) warn "请输入 1 或 2。" ;;
+          esac
+        done
+      fi
+    else
+      die "非交互模式：请使用 --down-domain（自有域名 TLS）或 --down-reality（REALITY 外部目标域名）指定下行方式。"
+    fi
+  else
+    down_mode="tls"
+  fi
+
+  if [[ "$down_mode" == "reality" ]]; then
+    down_domain=""
+    if [[ "$down_reality_cli" == "true" ]]; then
+      prompt_xhttp_domain down_reality "请输入下行 REALITY 伪装目标域名（例如 www.example.com）: " --down-reality true
+      [[ "$down_reality" != "$up_domain" ]] || die "下行 REALITY 目标域名不能与上行域名相同（HAProxy 需要按 SNI 区分）：${up_domain}"
+    else
+      while :; do
+        prompt_xhttp_domain down_reality "请输入下行 REALITY 伪装目标域名（例如 www.example.com）: " --down-reality false
+        [[ "$down_reality" != "$up_domain" ]] && break
+        warn "下行 REALITY 目标域名不能与上行域名相同（HAProxy 需要按 SNI 区分）。"
+        down_reality=""
+      done
+    fi
+    site_domains=("$up_domain")
+    if [[ "$address_cli" == "true" && -n "$server_address" ]]; then
+      validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
+    fi
+    # 提前探测公网 IP（若已有 curl），方便交互高级选项与总览直接显示。
+    probe_public_ips
+    return 0
+  fi
+
+  [[ "$address_cli" != "true" ]] || die "xhttp 方案仅在使用 --down-reality 时接受 --address。"
+  down_reality=""
   if [[ "$down_domain_cli" == "true" ]]; then
     prompt_xhttp_domain down_domain "请输入下行域名（例如 down.example.com）: " --down-domain true
     [[ "$down_domain" != "$up_domain" ]] || die "上行域名与下行域名不能相同：${up_domain}"
@@ -926,11 +1046,13 @@ configure_xpadding_obfs() {
 }
 
 uses_h3() {
+  ! uses_down_reality || return 1
   [[ "$mode" != "reality" ]] &&
     [[ "$up_alpn" == "h3" || ("$cdn_mode" != "full" && "$down_alpn" == "h3") ]]
 }
 
 cdn_uses_h3() {
+  ! uses_down_reality || return 1
   case "$cdn_mode" in
     up | full) [[ "$up_alpn" == "h3" ]] ;;
     down) [[ "$down_alpn" == "h3" ]] ;;
@@ -945,6 +1067,16 @@ configure_alpn() {
   validate_alpn_value --up-alpn "$up_alpn"
   validate_alpn_value --down-alpn "$down_alpn"
 
+  if uses_down_reality; then
+    [[ "$down_alpn_cli" != "true" ]] || die "使用 --down-reality 时下行固定走 REALITY（h2），不接受 --down-alpn。"
+    if [[ "$alpn" == "h3" || "$up_alpn" == "h3" ]]; then
+      die "使用 --down-reality 时，443 端口由 HAProxy 做 TCP 四层 SNI 分流，仅支持 h2，不接受 h3。"
+    fi
+    up_alpn="h2"
+    down_alpn="h2"
+    return 0
+  fi
+
   base="${alpn:-h2}"
   up_alpn="${up_alpn:-$base}"
   if [[ "$cdn_mode" == "full" ]]; then
@@ -957,6 +1089,8 @@ configure_alpn() {
 alpn_display() {
   if [[ "$cdn_mode" == "full" ]]; then
     printf '%s' "$up_alpn"
+  elif uses_down_reality; then
+    printf '%s（上行 TLS，下行 REALITY）' "$up_alpn"
   elif [[ "$up_alpn" == "$down_alpn" ]]; then
     printf '%s（上行与下行）' "$up_alpn"
   else
@@ -973,6 +1107,10 @@ finalize_options() {
       validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
     fi
     return 0
+  fi
+
+  if uses_down_reality && [[ -n "$server_address" ]]; then
+    validate_address "$server_address" || die "服务器地址格式不正确：${server_address}"
   fi
 
   if [[ "$vless_enc" == "on" ]]; then
@@ -1013,8 +1151,14 @@ prompt_advanced_options() {
         ech_hint="，ECH 配置=自定义"
       fi
     fi
-    printf '\n当前高级选项：XHTTP 混淆=%s（需 2026-07+ 内核），VLESS Encryption=%s，ALPN=%s，TLS 指纹=%s%s\n' \
-      "$xpadding_obfs" "$vless_enc" "$(alpn_display)" "$fingerprint" "$ech_hint" >/dev/tty
+    if uses_down_reality; then
+      addr_hint="${server_address:-${detected_ipv4:-${detected_ipv6:-自动探测}}}"
+      printf '\n当前高级选项：下行直连地址=%s，XHTTP 混淆=%s（需 2026-07+ 内核），VLESS Encryption=%s，ALPN=%s，TLS 指纹=%s%s\n' \
+        "$addr_hint" "$xpadding_obfs" "$vless_enc" "$(alpn_display)" "$fingerprint" "$ech_hint" >/dev/tty
+    else
+      printf '\n当前高级选项：XHTTP 混淆=%s（需 2026-07+ 内核），VLESS Encryption=%s，ALPN=%s，TLS 指纹=%s%s\n' \
+        "$xpadding_obfs" "$vless_enc" "$(alpn_display)" "$fingerprint" "$ech_hint" >/dev/tty
+    fi
   else
     if [[ "$ech_config" == "$DEFAULT_ECH_CONFIG" ]]; then
       ech_hint="默认"
@@ -1063,6 +1207,24 @@ prompt_advanced_options() {
     return 0
   fi
 
+  # xhttp + 下行 REALITY：可自定义下行直连服务器地址
+  if uses_down_reality; then
+    while :; do
+      prompt_read val "下行 REALITY 连接的服务器公网地址（IP 或域名，当前：${addr_hint}，回车保持，输入 auto 恢复自动探测）: "
+      if [[ -z "$val" ]]; then
+        break
+      elif [[ "${val,,}" == "auto" ]]; then
+        server_address=""
+        break
+      elif validate_address "$val"; then
+        server_address="$val"
+        break
+      else
+        warn "服务器地址格式不正确，请不要包含协议、端口或路径。"
+      fi
+    done
+  fi
+
   # xhttp 专属高级选项：XHTTP 混淆与直连 VLESS Encryption
   if [[ "$mode" == "xhttp" ]]; then
     while :; do
@@ -1090,8 +1252,10 @@ prompt_advanced_options() {
     done
   fi
 
-  # xhttp 与 hybrid 共有的高级选项：ALPN、TLS 指纹、ECH 配置
-  if [[ "$cdn_mode" == "full" ]]; then
+  # xhttp 与 hybrid 共有的高级选项：ALPN（下行 REALITY 时固定 h2）、TLS 指纹、ECH 配置
+  if uses_down_reality; then
+    info "下行使用 REALITY 且 443 由 HAProxy 做 TCP 分流，ALPN 固定为 h2。"
+  elif [[ "$cdn_mode" == "full" ]]; then
     while :; do
       prompt_read choice "客户端连接 ALPN（h2=HTTP/2 TCP，h3=HTTP/3 UDP 443）[h2/h3，当前：${up_alpn}，回车保持]: "
       case "${choice,,}" in
@@ -1159,13 +1323,21 @@ MENU
   fi
 
   while :; do
-    printf '可选 TLS 指纹：%s（经过 CDN 时不建议用 unsafe）\n' "$FINGERPRINTS" >/dev/tty
+    if uses_down_reality; then
+      printf '可选 TLS 指纹：%s\n' "$REALITY_FINGERPRINTS" >/dev/tty
+    else
+      printf '可选 TLS 指纹：%s（经过 CDN 时不建议用 unsafe）\n' "$FINGERPRINTS" >/dev/tty
+    fi
     prompt_read val "客户端 TLS 指纹（当前：${fingerprint}，回车保持）: "
     [[ -z "$val" ]] && break
     val="${val,,}"
-    if validate_fingerprint_value "$val"; then
+    rc=0
+    validate_fingerprint_value "$val" || rc=$?
+    if ((rc == 0)); then
       fingerprint="$val"
       break
+    elif ((rc == 2)); then
+      warn "REALITY 依赖 uTLS，不能使用 unsafe 指纹。"
     else
       warn "不支持的指纹：${val}"
     fi
@@ -1355,6 +1527,15 @@ detect_existing_configs() {
     fi
   fi
 
+  existing_haproxy="none"
+  if [[ -s "$HAPROXY_FILE" ]]; then
+    if grep -qF "$HAPROXY_MARK" "$HAPROXY_FILE"; then
+      existing_haproxy="managed"
+    else
+      existing_haproxy="unmanaged"
+    fi
+  fi
+
   non_empty_site_dirs=()
   if [[ "$mode" != "reality" ]]; then
     for domain in "${site_domains[@]}"; do
@@ -1409,6 +1590,14 @@ check_ports_preflight() {
 
   if [[ "$mode" == "reality" ]]; then
     listeners="$(ss -H -ltnp "sport = :${PORT}" 2>/dev/null || true)"
+    if [[ "$listeners" == *'"haproxy"'* ]]; then
+      if [[ "$init_system" == "systemd" ]]; then
+        preflight_blockers+=("TCP ${PORT} 被 HAProxy 占用（可能来自之前安装的 XHTTP + 下行 REALITY 方案）。如不再需要，请先执行：systemctl disable --now haproxy")
+      else
+        preflight_blockers+=("TCP ${PORT} 被 HAProxy 占用（可能来自之前安装的 XHTTP + 下行 REALITY 方案）。如不再需要，请先执行：rc-service haproxy stop && rc-update del haproxy default")
+      fi
+      return 0
+    fi
     if [[ "$listeners" == *'"caddy"'* ]]; then
       if [[ "$init_system" == "systemd" ]]; then
         preflight_blockers+=("TCP ${PORT} 被 Caddy 占用（可能来自之前安装的 XHTTP / hybrid 方案）。如不再需要，请先执行：systemctl disable --now caddy")
@@ -1418,7 +1607,23 @@ check_ports_preflight() {
       return 0
     fi
     check_port_preflight tcp "$PORT" xray
+  elif uses_down_reality; then
+    check_port_preflight tcp "$PORT" xray caddy haproxy
+    check_port_preflight tcp 80 caddy
+    check_port_preflight tcp "$CADDY_LOCAL_HTTPS_PORT" caddy
+    check_port_preflight tcp "$REALITY_LOCAL_PORT" xray
+    check_port_preflight tcp "$REALITY_FALLBACK_PORT" xray
+    check_port_preflight tcp "$XHTTP_LOCAL_PORT" xray
   else
+    listeners="$(ss -H -ltnp "sport = :${PORT}" 2>/dev/null || true)"
+    if [[ "$listeners" == *'"haproxy"'* ]]; then
+      if [[ "$init_system" == "systemd" ]]; then
+        preflight_blockers+=("TCP ${PORT} 被 HAProxy 占用（可能来自之前安装的 XHTTP + 下行 REALITY 方案）。如不再需要，请先执行：systemctl disable --now haproxy")
+      else
+        preflight_blockers+=("TCP ${PORT} 被 HAProxy 占用（可能来自之前安装的 XHTTP + 下行 REALITY 方案）。如不再需要，请先执行：rc-service haproxy stop && rc-update del haproxy default")
+      fi
+      return 0
+    fi
     check_port_preflight tcp "$PORT" xray caddy
     ! uses_h3 || check_port_preflight udp "$PORT" caddy
     check_port_preflight tcp 80 caddy
@@ -1427,22 +1632,23 @@ check_ports_preflight() {
 }
 
 check_reality_target_preflight() {
-  local http_ver=""
+  local http_ver="" target_dom=""
 
-  [[ "$mode" == "reality" ]] || return 0
+  uses_reality || return 0
+  target_dom="$(reality_target_domain)"
   if ! command -v curl >/dev/null 2>&1; then
     reality_target_check="skipped"
     return 0
   fi
 
   http_ver="$(curl -sI --connect-timeout 5 --max-time 8 --tlsv1.3 --http2 \
-    "https://${reality_domain}" -o /dev/null -w '%{http_version}' 2>/dev/null || true)"
+    "https://${target_dom}" -o /dev/null -w '%{http_version}' 2>/dev/null || true)"
   if [[ "$http_ver" == "2" ]]; then
     reality_target_check="ok"
-    info "目标域名 ${reality_domain} 支持 TLS 1.3 和 HTTP/2。"
+    info "目标域名 ${target_dom} 支持 TLS 1.3 和 HTTP/2。"
   else
     reality_target_check="warn"
-    warn "未能确认目标域名 ${reality_domain} 支持 TLS 1.3 和 HTTP/2（curl 返回 http_version=${http_ver:-失败}）；建议确认域名可用或更换目标站点。"
+    warn "未能确认目标域名 ${target_dom} 支持 TLS 1.3 和 HTTP/2（curl 返回 http_version=${http_ver:-失败}）；建议确认域名可用或更换目标站点。"
   fi
 }
 
@@ -1467,6 +1673,7 @@ run_preflight_checks() {
       check_reality_target_preflight
     else
       check_domain_dns
+      ! uses_down_reality || check_reality_target_preflight
     fi
   else
     if [[ "$check_only" == "true" ]]; then
@@ -1487,6 +1694,10 @@ need_xray_overwrite() {
 
 need_caddy_overwrite() {
   [[ "$mode" != "reality" && "$existing_caddy" == "unmanaged" ]]
+}
+
+need_haproxy_overwrite() {
+  uses_down_reality && [[ "$existing_haproxy" == "unmanaged" ]]
 }
 
 print_plan_summary() {
@@ -1510,6 +1721,14 @@ print_plan_summary() {
       elif [[ "$cdn_mode" == "down" ]]; then
         printf '上行域名：%s（IPv6 直连）\n' "$up_domain"
         printf '下行域名：%s（IPv4 经 Cloudflare）\n' "$down_domain"
+      elif uses_down_reality; then
+        if [[ "$cdn_mode" == "up" ]]; then
+          printf '上行域名：%s（经 Cloudflare CDN）\n' "$up_domain"
+        else
+          printf '上行域名：%s（直连）\n' "$up_domain"
+        fi
+        printf '下行方式：REALITY 直连（借用 %s，HAProxy 443 按 SNI 分流）\n' "$down_reality"
+        printf '下行直连地址：%s\n' "${server_address:-${detected_ipv4:-${detected_ipv6:-安装时自动探测}}}"
       elif [[ "$cdn_mode" == "up" ]]; then
         printf '上行域名：%s（经 Cloudflare CDN）\n' "$up_domain"
         printf '下行域名：%s（直连）\n' "$down_domain"
@@ -1542,6 +1761,13 @@ print_plan_summary() {
         managed) printf '已有 Caddy 配置：由本脚本生成（将更新）\n' ;;
         unmanaged) printf '已有 Caddy 配置：存在非本脚本生成的 %s（继续将直接覆盖，不保留备份，原有站点将失效）\n' "$CADDY_FILE" ;;
       esac
+      if uses_down_reality; then
+        case "$existing_haproxy" in
+          none) printf '已有 HAProxy 配置：无\n' ;;
+          managed) printf '已有 HAProxy 配置：由本脚本生成（将更新）\n' ;;
+          unmanaged) printf '已有 HAProxy 配置：存在非本脚本生成的 %s（继续将直接覆盖，不保留备份，原有转发将失效）\n' "$HAPROXY_FILE" ;;
+        esac
+      fi
       if ((${#non_empty_site_dirs[@]} > 0)); then
         printf '已有非空伪装站目录：%s（脚本不会改动其中内容）\n' "${non_empty_site_dirs[*]}"
       fi
@@ -1552,11 +1778,12 @@ print_plan_summary() {
 
 print_check_json() {
   local ok="true"
-  local need_x="false" need_c="false"
+  local need_x="false" need_c="false" need_h="false"
 
   ((${#preflight_blockers[@]} == 0)) || ok="false"
   need_xray_overwrite && need_x="true"
   need_caddy_overwrite && need_c="true"
+  need_haproxy_overwrite && need_h="true"
 
   json_emitted="true"
   printf '{'
@@ -1574,6 +1801,8 @@ print_check_json() {
     printf '"cdn_mode":%s,' "$(json_string "$cdn_mode")"
     printf '"up_domain":%s,' "$(json_string "$up_domain")"
     printf '"down_domain":%s,' "$(json_nullable_string "$down_domain")"
+    printf '"down_reality":%s,' "$(json_nullable_string "$down_reality")"
+    printf '"address":%s,' "$(json_nullable_string "$(uses_down_reality && printf '%s' "${server_address:-${detected_ipv4:-$detected_ipv6}}" || true)")"
     printf '"cdn_address":%s,' "$(json_nullable_string "$cdn_address")"
     printf '"port":%s,' "$PORT"
     printf '"fingerprint":%s,' "$(json_string "$fingerprint")"
@@ -1593,19 +1822,31 @@ print_check_json() {
   printf '"existing":{'
   printf '"xray_config":%s,' "$(json_bool "$existing_xray")"
   printf '"caddy_config":%s,' "$(json_string "$existing_caddy")"
+  printf '"haproxy_config":%s,' "$(json_string "$existing_haproxy")"
   printf '"non_empty_site_dirs":%s' "$(json_string_array "${non_empty_site_dirs[@]}")"
   printf '},'
   printf '"overwrite_required":{'
   printf '"xray":%s,' "$(json_bool "$need_x")"
-  printf '"caddy":%s' "$(json_bool "$need_c")"
+  printf '"caddy":%s,' "$(json_bool "$need_c")"
+  printf '"haproxy":%s' "$(json_bool "$need_h")"
   printf '},'
   printf '"blockers":%s,' "$(json_string_array "${preflight_blockers[@]}")"
   printf '"warnings":%s' "$(json_string_array "${collected_warnings[@]}")"
   printf '}\n'
 }
 
+join_by() {
+  local sep="$1" out="" item
+  shift
+  for item in "$@"; do
+    out+="${out:+$sep}${item}"
+  done
+  printf '%s' "$out"
+}
+
 handle_check_mode() {
   local b
+  local -a ov_names=() ov_flags=()
 
   if [[ "$json_output" == "true" ]]; then
     print_check_json
@@ -1617,12 +1858,20 @@ handle_check_mode() {
       done
       exit 1
     fi
-    if need_xray_overwrite && need_caddy_overwrite; then
-      warn "实际安装将覆盖已有 Xray 配置与非本脚本生成的 ${CADDY_FILE}（非交互安装需加 --force，或分别使用 --force-xray / --force-caddy）。"
-    elif need_xray_overwrite; then
-      warn "实际安装将覆盖已有 Xray 配置（非交互安装需加 --force 或 --force-xray）。"
-    elif need_caddy_overwrite; then
-      warn "实际安装将覆盖非本脚本生成的 ${CADDY_FILE}（非交互安装需加 --force 或 --force-caddy）。"
+    if need_xray_overwrite; then
+      ov_names+=("已有 Xray 配置")
+      ov_flags+=("--force-xray")
+    fi
+    if need_caddy_overwrite; then
+      ov_names+=("非本脚本生成的 ${CADDY_FILE}")
+      ov_flags+=("--force-caddy")
+    fi
+    if need_haproxy_overwrite; then
+      ov_names+=("非本脚本生成的 ${HAPROXY_FILE}")
+      ov_flags+=("--force-haproxy")
+    fi
+    if ((${#ov_names[@]} > 0)); then
+      warn "实际安装将覆盖$(join_by '、' "${ov_names[@]}")（非交互安装需加 --force，或使用 $(join_by ' / ' "${ov_flags[@]}")）。"
     fi
     info "预检完成：未发现阻断项，未对系统做任何修改。"
   fi
@@ -1634,7 +1883,8 @@ handle_check_mode() {
 }
 
 confirm_and_authorize_execution() {
-  local b missing_xray="false" missing_caddy="false" answer=""
+  local b missing_xray="false" missing_caddy="false" missing_haproxy="false" answer=""
+  local -a miss_names=() miss_flags=()
 
   if ((${#preflight_blockers[@]} > 0)); then
     if [[ "$json_output" == "true" ]]; then
@@ -1648,30 +1898,38 @@ confirm_and_authorize_execution() {
 
   if need_xray_overwrite && ! can_overwrite_xray; then
     missing_xray="true"
+    miss_names+=("已有 Xray 配置")
+    miss_flags+=("--force-xray")
   fi
   if need_caddy_overwrite && ! can_overwrite_caddy; then
     missing_caddy="true"
+    miss_names+=("非本脚本生成的 ${CADDY_FILE}")
+    miss_flags+=("--force-caddy")
+  fi
+  if need_haproxy_overwrite && ! can_overwrite_haproxy; then
+    missing_haproxy="true"
+    miss_names+=("非本脚本生成的 ${HAPROXY_FILE}")
+    miss_flags+=("--force-haproxy")
   fi
 
   if ! is_interactive; then
-    if [[ "$missing_xray" == "true" && "$missing_caddy" == "true" ]]; then
-      die "已存在 Xray 配置，且存在非本脚本生成的 ${CADDY_FILE}；如需全部覆盖，请添加 --force（或分别使用 --force-xray / --force-caddy）。"
-    elif [[ "$missing_xray" == "true" ]]; then
-      die "已存在 Xray 配置；如需覆盖，请添加 --force 或 --force-xray。"
-    elif [[ "$missing_caddy" == "true" ]]; then
-      die "已存在非本脚本生成的 ${CADDY_FILE}；如需覆盖，请添加 --force 或 --force-caddy。"
+    if ((${#miss_names[@]} > 0)); then
+      die "存在$(join_by '、' "${miss_names[@]}")；如需覆盖，请添加 --force（或使用 $(join_by ' / ' "${miss_flags[@]}")）。"
     fi
     return 0
   fi
 
   print_plan_summary
 
-  if [[ "$missing_xray" == "true" || "$missing_caddy" == "true" ]]; then
+  if [[ "$missing_xray" == "true" || "$missing_caddy" == "true" || "$missing_haproxy" == "true" ]]; then
     if [[ "$missing_xray" == "true" ]]; then
       warn "即将直接覆盖已有 Xray 配置（不保留备份），旧导入链接将失效。"
     fi
     if [[ "$missing_caddy" == "true" ]]; then
       warn "即将直接覆盖非本脚本生成的 ${CADDY_FILE}（不保留备份），其中原有站点将失效。"
+    fi
+    if [[ "$missing_haproxy" == "true" ]]; then
+      warn "即将直接覆盖非本脚本生成的 ${HAPROXY_FILE}（不保留备份），其中原有转发规则将失效。"
     fi
     prompt_read answer "确认覆盖上述已有配置并开始安装？[y/N] "
     [[ "$answer" =~ ^[Yy]$ ]] || die "已取消。"
@@ -1807,6 +2065,43 @@ patch_caddy_unit() {
   systemctl daemon-reload
 }
 
+install_haproxy() {
+  if command -v haproxy >/dev/null 2>&1; then
+    info "检测到已安装 HAProxy：$(haproxy -v 2>/dev/null | head -n 1)"
+    return 0
+  fi
+
+  info "安装 HAProxy……"
+  if command -v apk >/dev/null 2>&1; then
+    run_cmd apk add --no-cache haproxy haproxy-openrc </dev/null
+  elif command -v apt-get >/dev/null 2>&1; then
+    apt_update
+    apt_install haproxy
+  elif command -v dnf >/dev/null 2>&1; then
+    run_cmd dnf install -y haproxy </dev/null
+  elif command -v yum >/dev/null 2>&1; then
+    run_cmd yum install -y haproxy </dev/null
+  elif command -v zypper >/dev/null 2>&1; then
+    run_cmd zypper --non-interactive install haproxy </dev/null
+  else
+    die "未找到受支持的包管理器，请先手动安装 HAProxy。"
+  fi
+  command -v haproxy >/dev/null 2>&1 || die "HAProxy 安装失败：未找到 haproxy 命令。"
+}
+
+configure_selinux_haproxy() {
+  if command -v getenforce >/dev/null 2>&1 &&
+    [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]]; then
+    if command -v setsebool >/dev/null 2>&1; then
+      info "检测到 SELinux Enforcing，放行 HAProxy 连接本机后端端口……"
+      run_cmd setsebool -P haproxy_connect_any 1 ||
+        warn "未能设置 SELinux 布尔值 haproxy_connect_any；若 HAProxy 无法转发至本机 ${CADDY_LOCAL_HTTPS_PORT}/${REALITY_LOCAL_PORT}，请手动执行：setsebool -P haproxy_connect_any 1"
+    else
+      warn "检测到 SELinux Enforcing 且未找到 setsebool；请确认 SELinux 允许 HAProxy 连接本机端口 ${CADDY_LOCAL_HTTPS_PORT} 和 ${REALITY_LOCAL_PORT}。"
+    fi
+  fi
+}
+
 download_geodata() {
   asset_tmp_dir="$(mktemp -d /tmp/xray-geodata.XXXXXX)"
   info "下载 Loyalsoldier 路由数据……"
@@ -1839,7 +2134,7 @@ generate_credentials() {
   uuid="$("$XRAY_BIN" uuid | tr -d '\r\n')"
   [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || die "UUID 生成失败。"
 
-  if [[ "$mode" == "reality" ]]; then
+  if uses_reality; then
     key_output="$("$XRAY_BIN" x25519)"
     private_key="$(awk -F': *' 'tolower($1) ~ /private/ {print $2; exit}' <<<"$key_output")"
     public_key="$(awk -F': *' 'tolower($1) ~ /(password|public)/ {print $2; exit}' <<<"$key_output")"
@@ -1847,7 +2142,9 @@ generate_credentials() {
 
     [[ -n "$private_key" && -n "$public_key" ]] || die "REALITY X25519 密钥生成失败。"
     [[ "$short_id" =~ ^[0-9a-f]{16}$ ]] || die "Short ID 生成失败。"
-  else
+  fi
+
+  if [[ "$mode" != "reality" ]]; then
     xhttp_path="/$(openssl rand -hex 8)"
     [[ "$xhttp_path" =~ ^/[0-9a-f]{16}$ ]] || die "XHTTP 路径生成失败。"
     if [[ "$xpadding_obfs" == "on" ]]; then
@@ -1876,15 +2173,16 @@ generate_credentials() {
   fi
 }
 
-reality_inbounds_json() {
+reality_fallback_inbound_json() {
+  local target_dom="$1"
   cat <<EOF
     {
       "tag": "reality-fallback",
       "listen": "127.0.0.1",
-      "port": 4431,
+      "port": ${REALITY_FALLBACK_PORT},
       "protocol": "tunnel",
       "settings": {
-        "address": "${reality_domain}",
+        "address": "${target_dom}",
         "port": 443,
         "network": "tcp"
       },
@@ -1895,7 +2193,13 @@ reality_inbounds_json() {
         ],
         "routeOnly": true
       }
-    },
+    }
+EOF
+}
+
+reality_inbounds_json() {
+  cat <<EOF
+$(reality_fallback_inbound_json "$reality_domain"),
     {
       "tag": "vless-in",
       "listen": "::",
@@ -1915,7 +2219,7 @@ reality_inbounds_json() {
         "security": "reality",
         "realitySettings": {
           "show": false,
-          "target": "127.0.0.1:4431",
+          "target": "127.0.0.1:${REALITY_FALLBACK_PORT}",
           "xver": 0,
           "serverNames": [
             "${reality_domain}"
@@ -1930,7 +2234,47 @@ reality_inbounds_json() {
 EOF
 }
 
+# 下行 REALITY 终结器：仅监听本机接收 HAProxy 分流过来的 REALITY 流量；
+# 未鉴权流量由 realitySettings.target 回落到目标大站，已鉴权的 XHTTP 下行流通过 fallbacks 汇入 xhttp-in。
+reality_down_inbounds_json() {
+  cat <<EOF
+$(reality_fallback_inbound_json "$down_reality"),
+    {
+      "tag": "reality-down-in",
+      "listen": "127.0.0.1",
+      "port": ${REALITY_LOCAL_PORT},
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "none",
+        "fallbacks": [
+          {
+            "dest": "127.0.0.1:${XHTTP_LOCAL_PORT}"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "target": "127.0.0.1:${REALITY_FALLBACK_PORT}",
+          "xver": 0,
+          "serverNames": [
+            "${down_reality}"
+          ],
+          "privateKey": "${private_key}",
+          "shortIds": [
+            "${short_id}"
+          ]
+        }
+      }
+    }
+EOF
+}
+
 reality_routing_rules_json() {
+  local target_dom="$1"
   cat <<EOF
       {
         "type": "field",
@@ -1938,7 +2282,7 @@ reality_routing_rules_json() {
           "reality-fallback"
         ],
         "domain": [
-          "full:${reality_domain}"
+          "full:${target_dom}"
         ],
         "outboundTag": "direct"
       },
@@ -2008,7 +2352,10 @@ write_config() {
   if [[ "$mode" == "reality" ]]; then
     inbounds="$(reality_inbounds_json)"
     # 自带开头的换行，没有额外规则时 "rules": [ 后面不会多出空行。
-    mode_rules=$'\n'"$(reality_routing_rules_json)"
+    mode_rules=$'\n'"$(reality_routing_rules_json "$reality_domain")"
+  elif uses_down_reality; then
+    inbounds="$(xhttp_inbounds_json)"$',\n'"$(reality_down_inbounds_json)"
+    mode_rules=$'\n'"$(reality_routing_rules_json "$down_reality")"
   else
     inbounds="$(xhttp_inbounds_json)"
   fi
@@ -2132,8 +2479,16 @@ write_caddy_config() {
   caddy_tmp_dir="$(mktemp -d /tmp/caddy-config.XXXXXX)"
   caddy_tmp="${caddy_tmp_dir}/Caddyfile"
   {
+    printf '%s; rerunning the installer overwrites this file.\n' "$CADDY_MARK"
+    if uses_down_reality; then
+      cat <<EOF
+{
+https_port ${CADDY_LOCAL_HTTPS_PORT}
+}
+
+EOF
+    fi
     cat <<EOF
-${CADDY_MARK}; rerunning the installer overwrites this file.
 (xhttp_proxy) {
 handle ${xhttp_path}* {
 reverse_proxy 127.0.0.1:${XHTTP_LOCAL_PORT} {
@@ -2146,7 +2501,26 @@ versions h2c
 }
 EOF
     for domain in "${site_domains[@]}"; do
-      cat <<EOF
+      if uses_down_reality; then
+        # 80 端口公网监听用于 ACME HTTP-01 自动续期，并将 HTTP 跳转回标准 443（而非 :8443）。
+        # HTTPS 仅绑定本机 127.0.0.1:8443，由前置 HAProxy 按 SNI 转发。
+        cat <<EOF
+
+http://${domain} {
+redir https://${domain}{uri} permanent
+}
+
+${domain} {
+bind 127.0.0.1
+import xhttp_proxy
+handle {
+root * ${SITE_ROOT}/${domain}
+file_server
+}
+}
+EOF
+      else
+        cat <<EOF
 
 ${domain} {
 import xhttp_proxy
@@ -2156,6 +2530,7 @@ file_server
 }
 }
 EOF
+      fi
     done
   } >"$caddy_tmp"
   caddy fmt --overwrite "$caddy_tmp" >/dev/null 2>&1 || true
@@ -2166,6 +2541,62 @@ EOF
     die "Caddy 配置校验失败。"
   fi
   install -m 0644 "$caddy_tmp" "$CADDY_FILE"
+}
+
+write_haproxy_config() {
+  local haproxy_tmp validate_output
+
+  install -d -m 0755 "$(dirname "$HAPROXY_FILE")"
+  haproxy_tmp_dir="$(mktemp -d /tmp/haproxy-config.XXXXXX)"
+  haproxy_tmp="${haproxy_tmp_dir}/haproxy.cfg"
+  {
+    printf '%s; rerunning the installer overwrites this file.\n' "$HAPROXY_MARK"
+    printf 'global\n'
+    printf '    maxconn 4096\n'
+    if id haproxy >/dev/null 2>&1; then
+      printf '    user haproxy\n'
+      printf '    group haproxy\n'
+    fi
+    # systemd 下的 haproxy.service 使用 -Ws（master-worker + notify），不能再写 daemon。
+    if [[ "$init_system" == "openrc" ]]; then
+      printf '    daemon\n'
+    fi
+    cat <<EOF
+
+defaults
+    mode tcp
+    option dontlognull
+    timeout connect 5s
+    timeout client 1h
+    timeout server 1h
+
+frontend sni_443
+    bind 0.0.0.0:${PORT}
+EOF
+    if [[ -s /proc/net/if_inet6 ]]; then
+      printf '    bind [::]:%s v6only\n' "$PORT"
+    fi
+    cat <<EOF
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.ssl_hello_type 1 }
+    use_backend bk_xray_reality if { req.ssl_sni -i ${down_reality} }
+    use_backend bk_caddy if { req.ssl_sni -i ${up_domain} }
+    default_backend bk_caddy
+
+backend bk_xray_reality
+    server xray_reality 127.0.0.1:${REALITY_LOCAL_PORT}
+
+backend bk_caddy
+    server caddy_https 127.0.0.1:${CADDY_LOCAL_HTTPS_PORT}
+EOF
+  } >"$haproxy_tmp"
+
+  info "校验 HAProxy 配置……"
+  if ! validate_output="$(haproxy -c -f "$haproxy_tmp" 2>&1)"; then
+    printf '%s\n' "$validate_output" >&2
+    die "HAProxy 配置校验失败。"
+  fi
+  install -m 0644 "$haproxy_tmp" "$HAPROXY_FILE"
 }
 
 allow_geodata_updates() {
@@ -2301,16 +2732,25 @@ verify_https() {
 }
 
 print_status_hint() {
+  local svc
   if [[ "$init_system" == "systemd" ]]; then
     printf '查看状态：systemctl status %s --no-pager\n' "$*"
   else
-    printf '查看状态：rc-service %s status\n' "$1"
+    printf '查看状态：'
+    local first="true"
+    for svc in "$@"; do
+      [[ "$first" == "true" ]] || printf ' && '
+      first="false"
+      printf 'rc-service %s status' "$svc"
+    done
+    printf '\n'
   fi
 }
 
-# 用法：xhttp_extra_json <split|split-cdn|single>
+# 用法：xhttp_extra_json <split|split-cdn|split-reality|single>
 # split：下行直连下行域名；split-cdn：下行经 CDN 连接下行域名（hybrid），带 Host、可选 ECH，
-# 并固定用 IPv4 连接 Cloudflare；single：上下行同域（仅在启用 Padding 混淆时输出 extra）。
+# 并固定用 IPv4 连接 Cloudflare；split-reality：下行经 REALITY 直连服务器；
+# single：上下行同域（仅在启用 Padding 混淆时输出 extra）。
 # 服务端只有一个 xhttp-in 入站，启用 Padding 混淆时上行与下行 downloadSettings 都必须带上一致参数。
 xhttp_extra_json() {
   local layout="$1" address="$down_domain" tls_extra="" xhttp_extra="" sockopt=""
@@ -2327,6 +2767,13 @@ xhttp_extra_json() {
     return 0
   fi
 
+  if [[ "$layout" == "split-reality" ]]; then
+    [[ -z "$obfs_fields" ]] || xhttp_extra=",${obfs_fields}"
+    printf '{%s"downloadSettings":{"address":"%s","port":%s,"network":"xhttp","security":"reality","realitySettings":{"serverName":"%s","fingerprint":"%s","publicKey":"%s","shortId":"%s"},"xhttpSettings":{"path":"%s"%s}}}' \
+      "$top_prefix" "$server_address" "$PORT" "$down_reality" "$fingerprint" "$public_key" "$short_id" "$xhttp_path" "$xhttp_extra"
+    return 0
+  fi
+
   if [[ "$layout" == "split-cdn" ]]; then
     address="${cdn_address:-$down_domain}"
     [[ "$ech" != "true" ]] || tls_extra=",\"echConfigList\":\"${ech_config}\""
@@ -2339,8 +2786,8 @@ xhttp_extra_json() {
     "$top_prefix" "$address" "$PORT" "$down_domain" "$down_alpn" "$fingerprint" "$tls_extra" "$xhttp_path" "$xhttp_extra" "$sockopt"
 }
 
-# 用法：xhttp_link <连接地址> <XHTTP 模式> <备注> <split|split-cdn|single> [额外查询参数]
-# split / split-cdn 通过 extra.downloadSettings 让下行改走下行域名；single 上下行都走上行域名。
+# 用法：xhttp_link <连接地址> <XHTTP 模式> <备注> <split|split-cdn|split-reality|single> [额外查询参数]
+# split / split-cdn / split-reality 通过 extra.downloadSettings 拆分下行；single 上下行都走上行域名。
 xhttp_link() {
   local address="$1" link_mode="$2" name="$3" layout="$4" extra_query="${5:-}"
   local extra_json="" extra_param="" flow_param=""
@@ -2365,7 +2812,7 @@ cdn_query() {
 }
 
 build_links() {
-  local uri_host cdn_host
+  local uri_host cdn_host split_layout="split"
 
   link_types=()
   link_names=()
@@ -2380,19 +2827,20 @@ build_links() {
     return 0
   fi
 
+  ! uses_down_reality || split_layout="split-reality"
   cdn_host="${cdn_address:-$up_domain}"
   case "$cdn_mode" in
     none)
       link_types+=("direct")
       link_names+=("Xray-XHTTP")
-      link_uris+=("$(xhttp_link "$up_domain" stream-up Xray-XHTTP split)")
+      link_uris+=("$(xhttp_link "$up_domain" stream-up Xray-XHTTP "$split_layout")")
       ;;
     up)
       link_types+=("direct" "cdn_up" "cdn_full")
       link_names+=("Xray-XHTTP" "Xray-XHTTP-CDN" "Xray-XHTTP-CDN-Full")
       link_uris+=(
-        "$(xhttp_link "$up_domain" stream-up Xray-XHTTP split)"
-        "$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN split "$(cdn_query)")"
+        "$(xhttp_link "$up_domain" stream-up Xray-XHTTP "$split_layout")"
+        "$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN "$split_layout" "$(cdn_query)")"
         "$(xhttp_link "$cdn_host" packet-up Xray-XHTTP-CDN-Full single "$(cdn_query)")"
       )
       ;;
@@ -2436,6 +2884,8 @@ print_install_json() {
     printf '"cdn_mode":%s,' "$(json_string "$cdn_mode")"
     printf '"up_domain":%s,' "$(json_string "$up_domain")"
     printf '"down_domain":%s,' "$(json_nullable_string "$down_domain")"
+    printf '"down_reality":%s,' "$(json_nullable_string "$down_reality")"
+    printf '"address":%s,' "$(json_nullable_string "$(uses_down_reality && printf '%s' "$server_address" || true)")"
     printf '"cdn_address":%s,' "$(json_nullable_string "$cdn_address")"
     printf '"port":%s,' "$PORT"
     printf '"fingerprint":%s,' "$(json_string "$fingerprint")"
@@ -2461,6 +2911,11 @@ print_install_json() {
     printf '"xseq_header":%s,' "$(json_nullable_string "$xseq_header")"
     printf '"vless_encryption":%s,' "$(json_string "$vless_encryption")"
     printf '"vless_flow":%s' "$(json_nullable_string "$vless_flow")"
+    if uses_down_reality; then
+      printf ',"public_key":%s' "$(json_string "$public_key")"
+      printf ',"short_id":%s' "$(json_string "$short_id")"
+      printf ',"reality_sni":%s' "$(json_string "$down_reality")"
+    fi
   fi
   printf '},'
 
@@ -2479,6 +2934,9 @@ print_install_json() {
   printf '"xray_config":%s' "$(json_string "$CONFIG_FILE")"
   if [[ "$mode" != "reality" ]]; then
     printf ',"caddy_config":%s' "$(json_string "$CADDY_FILE")"
+    if uses_down_reality; then
+      printf ',"haproxy_config":%s' "$(json_string "$HAPROXY_FILE")"
+    fi
     printf ',"site_dirs":%s' "$(json_string_array "${site_dir_paths[@]}")"
   fi
   printf '},'
@@ -2499,6 +2957,9 @@ print_install_json() {
       printf ',"udp_443_listening":%s' "$udp_443_listening"
     else
       printf ',"udp_443_listening":null'
+    fi
+    if uses_down_reality; then
+      printf ',"reality_tls_ping":%s' "$(json_string "$reality_tls_ping_status")"
     fi
   fi
   printf '},'
@@ -2560,7 +3021,13 @@ print_cdn_checklist() {
     printf '  注意：经过 CDN 的连接启用了 h3，请确认优选地址 %s 支持 UDP %s。\n' "$cdn_address" "$PORT"
   fi
   case "$cdn_mode" in
-    up) printf '  注意：%s 必须保持灰云（仅 DNS）并直连本机。\n' "$down_domain" ;;
+    up)
+      if uses_down_reality; then
+        printf '  注意：下行通过 REALITY 直连本机 %s:%s（SNI：%s），不经过 Cloudflare。\n' "$server_address" "$PORT" "$down_reality"
+      else
+        printf '  注意：%s 必须保持灰云（仅 DNS）并直连本机。\n' "$down_domain"
+      fi
+      ;;
     down) printf '  注意：%s 必须保持灰云（仅 DNS），并且只配指向本机的 AAAA 记录。\n' "$up_domain" ;;
   esac
   printf '  注意：经过 CDN 的流量都由 Cloudflare 转发，免费套餐晚高峰可能较慢，大流量使用也可能违反其服务条款。\n'
@@ -2578,12 +3045,19 @@ print_xhttp_result() {
     site_dirs+="${site_dirs:+、}${SITE_ROOT}/${domain}"
   done
 
-  printf '\n\033[1;32m安装完成，Xray 与 Caddy 正在运行。\033[0m\n\n'
+  if uses_down_reality; then
+    printf '\n\033[1;32m安装完成，Xray、Caddy 与 HAProxy 正在运行。\033[0m\n\n'
+  else
+    printf '\n\033[1;32m安装完成，Xray 与 Caddy 正在运行。\033[0m\n\n'
+  fi
   if [[ "$cdn_mode" == "full" ]]; then
     printf '域名：%s（上下行都经过 Cloudflare）\n' "$up_domain"
   elif [[ "$cdn_mode" == "down" ]]; then
     printf '上行域名：%s（IPv6 直连）\n' "$up_domain"
     printf '下行域名：%s（IPv4 经 Cloudflare）\n' "$down_domain"
+  elif uses_down_reality; then
+    printf '上行域名：%s\n' "$up_domain"
+    printf '下行方式：REALITY 直连（SNI：%s，地址：%s）\n' "$down_reality" "$server_address"
   else
     printf '上行域名：%s\n' "$up_domain"
     printf '下行域名：%s\n' "$down_domain"
@@ -2591,6 +3065,10 @@ print_xhttp_result() {
   printf '端口：%s\n' "$PORT"
   printf 'UUID：%s\n' "$uuid"
   printf 'XHTTP 路径：%s\n' "$xhttp_path"
+  if uses_down_reality; then
+    printf 'REALITY 公钥：%s\n' "$public_key"
+    printf 'REALITY Short ID：%s\n' "$short_id"
+  fi
   if [[ "$xpadding_obfs" == "on" ]]; then
     printf 'XHTTP 混淆：已启用（Padding：%s，Session：%s，Seq：%s）\n' \
       "$xpadding_header" "$xsession_header" "$xseq_header"
@@ -2653,8 +3131,15 @@ print_xhttp_result() {
   fi
   printf 'Xray 配置：%s\n' "$CONFIG_FILE"
   printf 'Caddy 配置：%s\n' "$CADDY_FILE"
+  if uses_down_reality; then
+    printf 'HAProxy 配置：%s\n' "$HAPROXY_FILE"
+  fi
   printf '伪装站点目录：%s\n' "$site_dirs"
-  print_status_hint xray caddy
+  if uses_down_reality; then
+    print_status_hint xray caddy haproxy
+  else
+    print_status_hint xray caddy
+  fi
   printf '\n'
   if ((${#site_domains[@]} > 1)); then
     warn "伪装站点目录为空时首页返回 404；请为两个域名分别放入不同的静态站点（可用 skills/vless-deploy 让 agent 生成）。"
@@ -2681,6 +3166,7 @@ main() {
   else
     [[ "$mode" == "hybrid" ]] || prompt_cdn_mode
     prompt_xhttp_domains
+    validate_fingerprint
     prompt_cdn_options
     prompt_vless_enc
     configure_xpadding_obfs
@@ -2704,13 +3190,19 @@ main() {
     if [[ "$public_ips_probed" != "true" ]]; then
       [[ "$mode" != "hybrid" ]] || require_public_ipv6
       check_domain_dns
+      ! uses_down_reality || check_reality_target_preflight
     fi
+    ! uses_down_reality || resolve_server_address
   fi
 
   install_xray
   if [[ "$mode" != "reality" ]]; then
     install_caddy
     patch_caddy_unit
+    if uses_down_reality; then
+      install_haproxy
+      configure_selinux_haproxy
+    fi
   fi
   download_geodata
   generate_credentials
@@ -2718,12 +3210,17 @@ main() {
   allow_geodata_updates
   if [[ "$mode" == "reality" ]]; then
     open_firewall_ports "${PORT}/tcp"
+  elif uses_down_reality; then
+    prepare_site_dirs
+    write_caddy_config
+    write_haproxy_config
+    open_firewall_ports 80/tcp "${PORT}/tcp"
   else
     prepare_site_dirs
     write_caddy_config
     open_firewall_ports 80/tcp "${PORT}/tcp" "${PORT}/udp"
   fi
-  # XHTTP 方案中 Xray 先改为只监听本地端口，释放 443 后再启动 Caddy。
+  # XHTTP 方案中 Xray 先改为只监听本地端口，释放 443 后再启动 Caddy（与 HAProxy）。
   start_service xray
 
   if [[ "$mode" == "reality" ]]; then
@@ -2737,6 +3234,15 @@ main() {
     print_reality_result
   else
     start_service caddy
+    if uses_down_reality; then
+      start_service haproxy
+      if "$XRAY_BIN" tls ping "${down_reality}:443" >/dev/null 2>&1; then
+        reality_tls_ping_status="ok"
+      else
+        reality_tls_ping_status="failed"
+        warn "Xray 未能确认下行 REALITY 目标站点的 TLS 可用性；节点可能仍能启动，但建议更换支持 TLS 1.3 的目标域名。"
+      fi
+    fi
     verify_https
     build_links
     print_xhttp_result

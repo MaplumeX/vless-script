@@ -10,8 +10,9 @@
 | Xray 配置 | `/usr/local/etc/xray/config.json` | 全部 |
 | GeoIP / GeoSite | `/usr/local/share/xray/geoip.dat`、`geosite.dat` | 全部 |
 | Caddy 配置 | `/etc/caddy/Caddyfile` | XHTTP、hybrid |
+| HAProxy 配置 | `/etc/haproxy/haproxy.cfg` | XHTTP（`--down-reality`） |
 | 伪装站点目录 | `/var/www/<域名>/` | XHTTP、hybrid |
-| 服务单元 | systemd：`xray.service`、`caddy.service`；OpenRC：`/etc/init.d/xray`、`/etc/init.d/caddy` | 对应方案 |
+| 服务单元 | systemd：`xray.service`、`caddy.service`、`haproxy.service`；OpenRC：`/etc/init.d/xray`、`/etc/init.d/caddy`、`/etc/init.d/haproxy` | 对应方案 |
 
 > 重装时不保留旧配置备份；OpenRC 下会先清理旧的多文件 JSON 目录再写入单个 `config.json`。已有伪装站目录里的文件不会被改动。
 
@@ -20,10 +21,11 @@
 **systemd：**
 
 ```bash
-systemctl status xray caddy --no-pager
+systemctl status xray caddy haproxy --no-pager   # 未用 --down-reality 时省略 haproxy
 systemctl restart xray
 journalctl -u xray -n 100 --no-pager
 journalctl -u caddy -n 100 --no-pager
+journalctl -u haproxy -n 100 --no-pager
 ```
 
 **OpenRC（Alpine）：**
@@ -32,6 +34,7 @@ journalctl -u caddy -n 100 --no-pager
 rc-service xray status
 rc-service xray restart
 rc-service caddy status
+rc-service haproxy status   # 仅 --down-reality
 ```
 
 **配置语法校验与版本查看：**
@@ -39,6 +42,7 @@ rc-service caddy status
 ```bash
 /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+haproxy -c -f /etc/haproxy/haproxy.cfg   # 仅 --down-reality
 /usr/local/bin/xray version
 ```
 
@@ -46,7 +50,7 @@ caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
 脚本生成的路由顺序如下（Geo 数据来自 Loyalsoldier，每周一 04:30 自动更新）：
 
-1. REALITY 回落流量仅放行目标域名，其余回落阻断（仅 REALITY）；
+1. REALITY 回落流量仅放行目标域名，其余回落阻断（仅 REALITY 及 XHTTP `--down-reality`）；
 2. `geosite:category-ads-all` **阻断**（拦截常见广告与追踪域名）；
 3. `geosite:google`、`geosite:google-cn` 直连；
 4. `geosite:cn`、`geoip:cn` **阻断**（默认不代理中国大陆站点和 IP）；
@@ -68,11 +72,13 @@ ss -lntp 'sport = :80'
 ss -lunp 'sport = :443'   # 使用 HTTP/3（h3）时查 UDP 443
 ```
 
-如果是从 XHTTP / hybrid 切回 REALITY，443 被 Caddy 占着，先停用 Caddy 再重跑脚本：
+如果是从 XHTTP / hybrid 切回 REALITY，或从 XHTTP `--down-reality` 切回普通 XHTTP / hybrid，443 被 Caddy 或 HAProxy 占着，先停用不再需要的服务再重跑脚本：
 
 ```bash
-systemctl disable --now caddy                          # systemd
-rc-service caddy stop && rc-update del caddy default   # OpenRC
+systemctl disable --now caddy                          # systemd（停 Caddy）
+systemctl disable --now haproxy                        # systemd（停 HAProxy）
+rc-service caddy stop && rc-update del caddy default   # OpenRC（停 Caddy）
+rc-service haproxy stop && rc-update del haproxy default # OpenRC（停 HAProxy）
 ```
 
 ### 2. 服务正常，但客户端连不上
@@ -93,6 +99,7 @@ rc-service caddy stop && rc-update del caddy default   # OpenRC
   - **Xray 日志报 `invalid padding`（HTTP 400）或连不上**：客户端内核太老（不支持 2026-07+ 的新混淆字段或 VLESS Encryption），重跑脚本并在高级选项里关闭混淆/加密（或传 `--xpadding-obfs off` / `--vless-enc off`）。
   - **用 mihomo 手动配置**：别忘了把 `client-fingerprint` 设为和链接里 `fp` 一致的值（默认 `chrome`），mihomo 留空会退回原生 Go TLS。
   - **用了 `h3`**：确认云安全组和防火墙放行了 UDP 443、`ss -lunp 'sport = :443'` 能看到 Caddy，且本地网络没拦截 UDP/QUIC。
+  - **用了 `--down-reality`**：确认 `haproxy` 正在运行并监听 443（`ss -lntp 'sport = :443'`）、`xray tls ping <目标域名>:443` 正常，且客户端内核支持 XHTTP `downloadSettings` + REALITY；在开启 SELinux Enforcing 的系统上，若 HAProxy 无法连本机 8443/10443，执行 `setsebool -P haproxy_connect_any 1`。
 - **经过 Cloudflare CDN**：
   - 死循环重定向 → Cloudflare SSL 模式被设成了 Flexible，改成 **Full (strict)**；
   - 返回 403 或质询页 → 关闭 **Bot Fight Mode** 或给 XHTTP 路径加 WAF 跳过规则；
@@ -136,7 +143,7 @@ systemctl list-units --failed --no-pager
 
 ### 5. REALITY 自动探测的公网 IP 不对
 
-NAT 或多出口服务器请用 `--address` 显式指定客户端应连的地址或域名，例如：
+NAT 或多出口服务器（`reality` 方案或 `xhttp --down-reality`）请用 `--address` 显式指定客户端应连的地址或域名，例如：
 
 ```bash
 sudo bash install.sh --mode reality --domain www.example.com --address node.example.net
