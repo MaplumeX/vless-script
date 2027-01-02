@@ -33,10 +33,10 @@ curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode xhttp \
 curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode hybrid \
   --up-domain up.example.com --down-domain down.example.net
 
-# 7. XHTTP 多机分流（方案 1：A 机落地 + B 机转发下行 REALITY，A 机免 HAProxy 且上行可用 h3）
+# 7. XHTTP 多机分流（方案 1：B 机落地 + A 机转发下行 REALITY，B 机免 HAProxy 且上行可用 h3）
 curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode xhttp \
   --up-domain up.example.com --down-reality www.example.com \
-  --down-relay 198.51.100.20
+  --down-relay 198.51.100.10
 
 # 8. XHTTP 多机分流（方案 3：C 机纯落地 + A/B 两台转发机，隔离端口 20443 / 20444）
 curl -fsSL "$URL" | sudo bash -s -- --non-interactive --mode xhttp \
